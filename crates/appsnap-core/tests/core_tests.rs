@@ -1,0 +1,776 @@
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use appsnap_core::{
+    CaptureOptions, Collector, CollectorError, DiffKind, FixedClock, GcPolicy, LogEntry, LogLevel,
+    MAX_LOG_ENTRIES, MAX_UI_NODES, NetRequest, RenderOptions, SCHEMA_VERSION, SectionMask,
+    Snapshot, SnapshotStore, SocketEntry, StorageItem, StorageKind, TargetDescriptor, TargetKind,
+    TargetMeta, UiNode, check_path, check_process, check_target_descriptor, check_target_meta,
+    diff_snapshots, diff_text_lines, filter_targets, is_denied_path, is_denied_process_name,
+    is_sensitive_header, is_sensitive_key, redact_key_value, redact_snapshot, redact_text,
+    redact_url, render_diff, render_json, render_text, run_collectors, slugify,
+};
+use chrono::{DateTime, Duration, Utc};
+use tempfile::TempDir;
+
+fn sample_snapshot() -> Snapshot {
+    let mut snap = Snapshot::new(
+        TargetMeta {
+            label: "Acme Dashboard".to_string(),
+            kind: TargetKind::Hybrid,
+            pid: Some(18420),
+            exe: Some(r"C:\Apps\Acme\acme.exe".to_string()),
+            url: Some("http://localhost:3000/orders".to_string()),
+            title: Some("Orders — Acme".to_string()),
+            viewport: Some((1440, 900)),
+            focus_ref: Some("e5".to_string()),
+            memory_bytes: Some(142 * 1024 * 1024),
+            extra: BTreeMap::new(),
+        },
+        "2026-11-28T02:45:00Z",
+    );
+
+    snap.ui.nodes = vec![
+        UiNode {
+            id: "e1".into(),
+            role: "nav".into(),
+            name: "Main".into(),
+            value: None,
+            states: vec![],
+            depth: 0,
+            bounds: None,
+        },
+        UiNode {
+            id: "e2".into(),
+            role: "link".into(),
+            name: "Dashboard".into(),
+            value: None,
+            states: vec![],
+            depth: 1,
+            bounds: None,
+        },
+        UiNode {
+            id: "e3".into(),
+            role: "link".into(),
+            name: "Orders".into(),
+            value: None,
+            states: vec!["current".into()],
+            depth: 1,
+            bounds: None,
+        },
+        UiNode {
+            id: "e5".into(),
+            role: "input".into(),
+            name: "Search orders".into(),
+            value: Some("ORD-99".into()),
+            states: vec!["focused".into()],
+            depth: 0,
+            bounds: Some((10, 20, 200, 32)),
+        },
+        UiNode {
+            id: "e7".into(),
+            role: "alert".into(),
+            name: "Failed to load order #99 (502)".into(),
+            value: None,
+            states: vec![],
+            depth: 0,
+            bounds: None,
+        },
+    ];
+
+    snap.logs.entries = vec![
+        LogEntry {
+            timestamp: Some("14:02:11.204".into()),
+            level: LogLevel::Error,
+            source: "console".into(),
+            message: "TypeError: Cannot read properties of undefined".into(),
+            location: None,
+        },
+        LogEntry {
+            timestamp: Some("14:02:11.310".into()),
+            level: LogLevel::Warn,
+            source: "console".into(),
+            message: "Retry 1/3 scheduled in 1000ms".into(),
+            location: None,
+        },
+        LogEntry {
+            timestamp: Some("14:02:12.400".into()),
+            level: LogLevel::Info,
+            source: "stdout".into(),
+            message: "GET /api/orders/99 -> 502 (112ms)".into(),
+            location: None,
+        },
+    ];
+
+    snap.network.requests = vec![
+        NetRequest {
+            method: "GET".into(),
+            url: "/api/orders/99".into(),
+            status: Some(502),
+            duration_ms: Some(112),
+            bytes: Some(248),
+            failed: true,
+            error: Some("Bad Gateway".into()),
+            headers: BTreeMap::new(),
+            body_preview: None,
+        },
+        NetRequest {
+            method: "GET".into(),
+            url: "/api/orders?q=ORD-99".into(),
+            status: Some(200),
+            duration_ms: Some(34),
+            bytes: Some(4300),
+            failed: false,
+            error: None,
+            headers: BTreeMap::new(),
+            body_preview: None,
+        },
+    ];
+    snap.network.sockets = vec![
+        SocketEntry {
+            proto: "tcp".into(),
+            state: "LISTEN".into(),
+            local: "127.0.0.1:3000".into(),
+            remote: None,
+            pid: 18420,
+        },
+        SocketEntry {
+            proto: "tcp".into(),
+            state: "ESTABLISHED".into(),
+            local: "127.0.0.1:54112".into(),
+            remote: Some("127.0.0.1:5432".into()),
+            pid: 18420,
+        },
+    ];
+
+    snap.storage.items = vec![
+        StorageItem {
+            kind: StorageKind::LocalStorage,
+            scope: None,
+            key: "theme".into(),
+            value: "dark".into(),
+            flags: vec![],
+        },
+        StorageItem {
+            kind: StorageKind::LocalStorage,
+            scope: None,
+            key: "auth_token".into(),
+            value: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U".into(),
+            flags: vec![],
+        },
+        StorageItem {
+            kind: StorageKind::Cookie,
+            scope: None,
+            key: "session_id".into(),
+            value: "s9876543210".into(),
+            flags: vec!["HttpOnly".into(), "SameSite=Lax".into(), "domain=localhost".into()],
+        },
+        StorageItem {
+            kind: StorageKind::IndexedDb,
+            scope: None,
+            key: "acme-cache".into(),
+            value: "orders(128), products(42)".into(),
+            flags: vec![],
+        },
+    ];
+
+    snap
+}
+
+#[test]
+fn denylist_blocks_all_adr006_processes_and_paths() {
+    for name in [
+        "sing-box.exe",
+        "SING-BOX.EXE",
+        "sing-box",
+        "singbox-watch.exe",
+        "singbox-watch",
+        "proxy-tray.exe",
+        "Proxy-Tray.EXE",
+        r"C:\Users\User\Tools\sing-box\sing-box.exe",
+    ] {
+        assert!(is_denied_process_name(name), "expected denied: {name}");
+        assert!(check_process(Some(name), None).is_err());
+    }
+
+    for path in [
+        r"C:\Users\User\Tools\sing-box\config.json",
+        r"C:\Users\User\Tools\sing-box",
+        r"\\?\C:\Users\User\Tools\singbox-watch\watch.log",
+        "C:/Users/User/Tools/singbox-watch/state.db",
+        r"Tools\sing-box\tun.json",
+        r"D:\somewhere\proxy-tray.exe",
+    ] {
+        assert!(is_denied_path(path), "expected denied path: {path}");
+        assert!(check_path(&PathBuf::from(path)).is_err());
+    }
+
+    // Legitimate apps and similar-looking names must NOT be blocked.
+    for ok in [
+        "notepad.exe",
+        "chrome.exe",
+        r"C:\Users\User\Tools\my-app\app.exe",
+        r"C:\Users\User\Tools\sing-boxer\readme.txt",
+        "box.exe",
+    ] {
+        assert!(!is_denied_process_name(ok), "false positive name: {ok}");
+        assert!(!is_denied_path(ok), "false positive path: {ok}");
+    }
+}
+
+#[test]
+fn denylist_filters_targets_and_blocks_target_meta() {
+    let targets = vec![
+        TargetDescriptor {
+            id: "1".into(),
+            kind: TargetKind::Native,
+            title: "Notepad".into(),
+            detail: r"C:\Windows\System32\notepad.exe".into(),
+            pid: Some(100),
+            cdp_endpoint: None,
+        },
+        TargetDescriptor {
+            id: "2".into(),
+            kind: TargetKind::Native,
+            title: "Proxy Tray".into(),
+            detail: r"C:\Users\User\Tools\sing-box\proxy-tray.exe".into(),
+            pid: Some(200),
+            cdp_endpoint: None,
+        },
+        TargetDescriptor {
+            id: "3".into(),
+            kind: TargetKind::Native,
+            title: "singbox-watch".into(),
+            detail: "watcher".into(),
+            pid: Some(300),
+            cdp_endpoint: None,
+        },
+    ];
+
+    assert!(check_target_descriptor(&targets[1]).is_err());
+    let filtered = filter_targets(targets);
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].title, "Notepad");
+
+    let mut bad_meta = TargetMeta {
+        label: "Proxy".into(),
+        exe: Some(r"C:\Users\User\Tools\sing-box\sing-box.exe".into()),
+        ..TargetMeta::default()
+    };
+    assert!(matches!(
+        check_target_meta(&bad_meta),
+        Err(CollectorError::DeniedTarget { .. })
+    ));
+
+    bad_meta.exe = None;
+    bad_meta
+        .extra
+        .insert("cmdline".into(), r"C:\Users\User\Tools\singbox-watch\run.exe".into());
+    assert!(matches!(
+        check_target_meta(&bad_meta),
+        Err(CollectorError::DeniedTarget { .. })
+    ));
+}
+
+#[test]
+fn redactor_masks_keys_headers_urls_and_token_patterns() {
+    assert!(is_sensitive_key("auth_token"));
+    assert!(is_sensitive_key("SESSION_ID"));
+    assert!(is_sensitive_key("x-api-key"));
+    assert!(is_sensitive_key("private_key"));
+    assert!(is_sensitive_key("pwd"));
+    assert!(is_sensitive_key("user_pwd"));
+    assert!(!is_sensitive_key("theme"));
+    assert!(!is_sensitive_key("author"));
+    assert!(!is_sensitive_key("draft_search"));
+
+    assert!(is_sensitive_header("Authorization"));
+    assert!(is_sensitive_header("set-cookie"));
+    assert!(is_sensitive_header("X-Api-Key"));
+    assert!(!is_sensitive_header("Content-Type"));
+
+    let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U";
+    assert_eq!(redact_key_value("auth_token", jwt), "<REDACTED:jwt>");
+    assert_eq!(redact_key_value("session_id", "abc123"), "<REDACTED>");
+    assert_eq!(redact_key_value("theme", "dark"), "dark");
+
+    let text = format!(
+        "Authorization: Bearer supersecretvalue12345\n\
+         jwt={jwt}\n\
+         password=myplainpass99\n\
+         openai=sk-proj-1234567890abcdefghijklmnop\n\
+         gh=ghp_1234567890abcdefghijklmnop\n\
+         aws=AKIAIOSFODNN7EXAMPLE\n\
+         google=AIzaSyD-1234567890abcdefghijklmno\n\
+         slack=xoxb-1234567890-abcdefghij\n\
+         basic=Basic dXNlcjpwYXNzMTIzNA=="
+    );
+    let scrubbed = redact_text(&text);
+    assert!(!scrubbed.contains("supersecretvalue12345"));
+    assert!(!scrubbed.contains("myplainpass99"));
+    assert!(scrubbed.contains("password=<REDACTED>"));
+    assert!(!scrubbed.contains("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"));
+    assert!(!scrubbed.contains("sk-proj-1234567890"));
+    assert!(!scrubbed.contains("ghp_1234567890"));
+    assert!(!scrubbed.contains("AKIAIOSFODNN7EXAMPLE"));
+    assert!(!scrubbed.contains("AIzaSyD-1234567890"));
+    assert!(!scrubbed.contains("xoxb-1234567890"));
+    assert!(!scrubbed.contains("dXNlcjpwYXNzMTIzNA=="));
+    assert!(scrubbed.contains("<REDACTED:header>"));
+    assert!(scrubbed.contains("<REDACTED:jwt>"));
+    assert!(scrubbed.contains("<REDACTED:api_key>"));
+    assert!(scrubbed.contains("<REDACTED:basic>"));
+
+    let url = "https://admin:hunter2@api.example.com/v1?q=orders&api_key=secret999&token=eyJhbGciOiJIUzI1NiJ9.eyJ1IjoxfQ.abcdef123456";
+    let scrubbed_url = redact_url(url);
+    assert!(!scrubbed_url.contains("hunter2"));
+    assert!(!scrubbed_url.contains("secret999"));
+    assert!(!scrubbed_url.contains("eyJhbGciOiJIUzI1NiJ9"));
+    assert!(scrubbed_url.contains("q=orders"));
+    assert!(scrubbed_url.contains("api_key=<REDACTED>"));
+    assert!(scrubbed_url.contains("token=<REDACTED:jwt>"));
+}
+
+#[test]
+fn redact_snapshot_scrubs_all_sections_including_headers_and_password_inputs() {
+    let mut snap = sample_snapshot();
+    snap.ui.nodes.push(UiNode {
+        id: "e9".into(),
+        role: "password".into(),
+        name: "Account Password".into(),
+        value: Some("my-super-secret".into()),
+        states: vec![],
+        depth: 0,
+        bounds: None,
+    });
+    snap.network.requests[0]
+        .headers
+        .insert("Authorization".into(), "Bearer tok_1234567890abcdef".into());
+    snap.network.requests[0]
+        .headers
+        .insert("Content-Type".into(), "application/json".into());
+    snap.network.requests[0].body_preview =
+        Some(r#"{"password":"topsecret","order":99}"#.into());
+
+    redact_snapshot(&mut snap);
+    assert!(snap.redacted);
+    assert_eq!(snap.ui.nodes.last().unwrap().value.as_deref(), Some("<REDACTED>"));
+    assert_eq!(
+        snap.network.requests[0].headers.get("Authorization").map(String::as_str),
+        Some("<REDACTED:bearer>")
+    );
+    assert_eq!(
+        snap.network.requests[0].headers.get("Content-Type").map(String::as_str),
+        Some("application/json")
+    );
+    let body = snap.network.requests[0].body_preview.as_deref().unwrap();
+    assert!(!body.contains("topsecret"));
+    assert!(body.contains(r#""order":99"#));
+    assert_eq!(snap.storage.items[1].value, "<REDACTED:jwt>");
+    assert_eq!(snap.storage.items[2].value, "<REDACTED>");
+    assert_eq!(snap.storage.items[0].value, "dark");
+}
+
+#[test]
+fn render_text_matches_spec_format_and_no_redact_warning() {
+    let mut snap = sample_snapshot();
+    redact_snapshot(&mut snap);
+
+    let text = render_text(&snap, &RenderOptions::default());
+    assert!(text.contains(
+        r#"# appsnap v1 | 2026-11-28T02:45:00Z | target: "Acme Dashboard" | kind: cdp+native | pid: 18420"#
+    ));
+    assert!(text.contains("meta: url=http://localhost:3000/orders viewport=1440x900"));
+    assert!(text.contains("mem=142MB"));
+    assert!(text.contains("[ui] (5 shown / 5 total)"));
+    assert!(text.contains("e5 input \"Search orders\" = \"ORD-99\" [focused]"));
+    assert!(text.contains("[logs] (3 shown, 1 errors, 1 warn)"));
+    assert!(text.contains("FAIL 502 GET  /api/orders/99 112ms 248B err=\"Bad Gateway\""));
+    assert!(text.contains("sock LISTEN      127.0.0.1:3000"));
+    assert!(text.contains("ls  auth_token = <REDACTED:jwt>"));
+    assert!(text.contains("ck  session_id = <REDACTED> (HttpOnly, SameSite=Lax, domain=localhost)"));
+    assert!(text.contains("idb acme-cache: orders(128), products(42)"));
+    assert!(!text.contains("[WARNING: redaction disabled]"));
+
+    snap.redacted = false;
+    let unredacted = render_text(&snap, &RenderOptions::default());
+    assert!(unredacted.contains("[WARNING: redaction disabled]"));
+}
+
+#[test]
+fn render_text_enforces_budget_and_prioritizes_alerts_errors_and_failures() {
+    let mut snap = sample_snapshot();
+    for i in 0..80 {
+        snap.ui.nodes.push(UiNode {
+            id: format!("n{i}"),
+            role: "generic".into(),
+            name: format!("Low priority filler container item #{i} with extra descriptive text"),
+            value: None,
+            states: vec![],
+            depth: 2,
+            bounds: None,
+        });
+    }
+    for i in 0..60 {
+        snap.logs.entries.push(LogEntry {
+            timestamp: Some(format!("14:03:{:02}.000", i % 60)),
+            level: LogLevel::Debug,
+            source: "app".into(),
+            message: format!("Verbose debug heartbeat trace #{i} payload=abcdef123456"),
+            location: None,
+        });
+    }
+    for i in 0..40 {
+        snap.network.requests.push(NetRequest {
+            method: "GET".into(),
+            url: format!("/static/assets/chunk-{i}.js"),
+            status: Some(200),
+            duration_ms: Some(12),
+            bytes: Some(1024),
+            failed: false,
+            error: None,
+            headers: BTreeMap::new(),
+            body_preview: None,
+        });
+    }
+
+    redact_snapshot(&mut snap);
+    let budget = 1_600;
+    let rendered = render_text(
+        &snap,
+        &RenderOptions {
+            sections: SectionMask::all(),
+            budget_chars: Some(budget),
+            ..RenderOptions::default()
+        },
+    );
+
+    assert!(
+        rendered.chars().count() <= budget,
+        "rendered {} chars > budget {}",
+        rendered.chars().count(),
+        budget
+    );
+    // High-priority items must survive tight truncation.
+    assert!(rendered.contains("e7 alert \"Failed to load order #99 (502)\""));
+    assert!(rendered.contains("e5 input \"Search orders\" = \"ORD-99\" [focused]"));
+    assert!(rendered.contains("ERR [console] TypeError"));
+    assert!(rendered.contains("FAIL 502 GET  /api/orders/99"));
+    assert!(rendered.contains("sock LISTEN      127.0.0.1:3000"));
+    assert!(rendered.contains("omitted; use --full or --section"));
+
+    // `--full` lifts budget and renders everything.
+    let full = render_text(
+        &snap,
+        &RenderOptions {
+            sections: SectionMask::all(),
+            budget_chars: None,
+            ..RenderOptions::default()
+        },
+    );
+    assert!(full.chars().count() > budget);
+    assert!(!full.contains("omitted; use --full"));
+}
+
+#[test]
+fn diff_engine_emits_unchanged_and_structured_deltas() {
+    let mut old = sample_snapshot();
+    redact_snapshot(&mut old);
+
+    // Identical state with different timestamp/memory must be `unchanged`.
+    let mut same = old.clone();
+    same.captured_at = "2026-11-28T02:46:00Z".into();
+    same.target.memory_bytes = Some(150 * 1024 * 1024);
+    let d_same = diff_snapshots(&old, &same, SectionMask::all());
+    assert!(d_same.is_unchanged());
+    assert_eq!(render_diff(&d_same, None), "unchanged");
+
+    // Mutate each section.
+    let mut changed = old.clone();
+    changed.target.url = Some("http://localhost:3000/orders/99".into());
+    changed.ui.nodes[3].value = Some("ORD-100".into()); // e5 changed
+    changed.ui.nodes.remove(4); // e7 removed
+    changed.ui.nodes.push(UiNode {
+        id: "e8".into(),
+        role: "status".into(),
+        name: "Order loaded".into(),
+        value: None,
+        states: vec![],
+        depth: 0,
+        bounds: None,
+    });
+    changed.logs.entries.push(LogEntry {
+        timestamp: Some("14:02:15.000".into()),
+        level: LogLevel::Info,
+        source: "console".into(),
+        message: "Order #99 loaded".into(),
+        location: None,
+    });
+    changed.network.sockets[1].state = "CLOSE_WAIT".into();
+    changed.storage.items[0].value = "light".into();
+
+    let diff = diff_snapshots(&old, &changed, SectionMask::all());
+    assert!(!diff.is_unchanged());
+    assert!(diff.ui.iter().any(|l| l.kind == DiffKind::Changed && l.text.contains("ORD-100")));
+    assert!(diff.ui.iter().any(|l| l.kind == DiffKind::Removed && l.text.contains("e7 alert")));
+    assert!(diff.ui.iter().any(|l| l.kind == DiffKind::Added && l.text.contains("e8 status")));
+    assert!(diff.logs.iter().any(|l| l.kind == DiffKind::Added && l.text.contains("Order #99 loaded")));
+    assert!(diff.network.iter().any(|l| l.kind == DiffKind::Changed && l.text.contains("CLOSE_WAIT")));
+    assert!(diff.storage.iter().any(|l| l.kind == DiffKind::Changed && l.text.contains("light")));
+
+    let rendered = render_diff(&diff, None);
+    assert!(rendered.contains("[meta]"));
+    assert!(rendered.contains("[ui]"));
+    assert!(rendered.contains("[logs]"));
+    assert!(rendered.contains("[network]"));
+    assert!(rendered.contains("[storage]"));
+    assert!(rendered.contains("~ "));
+    assert!(rendered.contains("+ "));
+    assert!(rendered.contains("- "));
+
+    // Plain text fallback diff ignores `# appsnap ...` timestamp line.
+    let txt_a = render_text(&old, &RenderOptions::default());
+    let txt_b = render_text(&same, &RenderOptions::default());
+    assert_eq!(diff_text_lines(&txt_a, &txt_b), "unchanged");
+}
+
+#[test]
+fn store_saves_lists_loads_latest_and_runs_age_and_size_gc() {
+    let tmp = TempDir::new().expect("tempdir");
+    let t0 = DateTime::parse_from_rfc3339("2026-11-01T12:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+
+    let store_t0 = SnapshotStore::with_clock(tmp.path().to_path_buf(), Arc::new(FixedClock(t0)))
+        .with_auto_gc(None);
+
+    let mut snap1 = sample_snapshot();
+    snap1.target.label = "42-My App".into();
+    redact_snapshot(&mut snap1);
+    let txt1 = render_text(&snap1, &RenderOptions::default());
+    let saved1 = store_t0.save(&snap1, &txt1).expect("save 1");
+    assert!(saved1.json_path.exists());
+    assert!(saved1.txt_path.exists());
+    assert_eq!(saved1.slug, "42-my-app");
+
+    // Save a second snapshot at the exact same timestamp to test collision handling.
+    let saved1_dup = store_t0.save(&snap1, &txt1).expect("save 1 dup");
+    assert_ne!(saved1.id, saved1_dup.id);
+    assert_eq!(saved1_dup.slug, "42-my-app");
+
+    // Save a newer snapshot 10 days later.
+    let t10 = t0 + Duration::days(10);
+    let store_t10 = SnapshotStore::with_clock(tmp.path().to_path_buf(), Arc::new(FixedClock(t10)))
+        .with_auto_gc(None);
+    let mut snap2 = snap1.clone();
+    snap2.captured_at = "2026-11-11T12:00:00Z".into();
+    snap2.target.title = Some("Updated Title".into());
+    let txt2 = render_text(&snap2, &RenderOptions::default());
+    let saved2 = store_t10.save(&snap2, &txt2).expect("save 2");
+
+    let history = store_t10.list_history(None).expect("history");
+    assert_eq!(history.len(), 3);
+    assert_eq!(history[0].id, saved2.id);
+
+    // `latest_for_target` matches by label or slug even with numeric prefix.
+    let (latest_entry, latest_snap) = store_t10
+        .latest_for_target("42-My App")
+        .expect("latest")
+        .expect("some");
+    assert_eq!(latest_entry.id, saved2.id);
+    assert_eq!(latest_snap.target.title.as_deref(), Some("Updated Title"));
+
+    // Age GC (7 days) removes the 2 snapshots from t0 and keeps t10.
+    let report = store_t10
+        .gc(GcPolicy {
+            max_age_days: 7,
+            max_bytes: 200 * 1024 * 1024,
+        })
+        .expect("gc");
+    assert_eq!(report.removed_snapshots, 2);
+    assert_eq!(report.removed_files, 4);
+    assert_eq!(report.remaining_snapshots, 1);
+    assert!(!saved1.json_path.exists());
+    assert!(saved2.json_path.exists());
+
+    // Size GC (max_bytes = 10) evicts remaining snapshot too.
+    let report2 = store_t10
+        .gc(GcPolicy {
+            max_age_days: 30,
+            max_bytes: 10,
+        })
+        .expect("gc size");
+    assert_eq!(report2.removed_snapshots, 1);
+    assert_eq!(report2.remaining_snapshots, 0);
+}
+
+struct MockCollector {
+    extra_nodes: usize,
+    secret_log: bool,
+    discover_denied_exe: bool,
+}
+
+impl Collector for MockCollector {
+    fn name(&self) -> &'static str {
+        "mock"
+    }
+
+    fn collect(&self, opts: &CaptureOptions, out: &mut Snapshot) -> Result<(), CollectorError> {
+        if self.discover_denied_exe {
+            out.target.exe = Some(r"C:\Users\User\Tools\sing-box\sing-box.exe".into());
+        }
+        if opts.sections.ui {
+            for i in 0..self.extra_nodes {
+                out.ui.nodes.push(UiNode {
+                    id: format!("e{i}"),
+                    role: "button".into(),
+                    name: format!("Btn {i}"),
+                    value: None,
+                    states: vec![],
+                    depth: 0,
+                    bounds: None,
+                });
+            }
+        }
+        if opts.sections.logs && self.secret_log {
+            for i in 0..(MAX_LOG_ENTRIES + 25) {
+                out.logs.entries.push(LogEntry {
+                    timestamp: None,
+                    level: LogLevel::Info,
+                    source: "mock".into(),
+                    message: format!("line {i} sk-proj-1234567890abcdefghijklmnop"),
+                    location: None,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn pipeline_enforces_caps_redaction_and_post_collect_denylist() {
+    let collector = MockCollector {
+        extra_nodes: MAX_UI_NODES + 50,
+        secret_log: true,
+        discover_denied_exe: false,
+    };
+    let mut snap = Snapshot::new(
+        TargetMeta {
+            label: "Demo".into(),
+            kind: TargetKind::Mock,
+            ..TargetMeta::default()
+        },
+        "2026-11-28T02:45:00Z",
+    );
+    let opts = CaptureOptions::default();
+    run_collectors(&[&collector], &opts, &mut snap).expect("collect");
+
+    assert_eq!(snap.schema_version, SCHEMA_VERSION);
+    assert_eq!(snap.ui.nodes.len(), MAX_UI_NODES);
+    assert_eq!(snap.ui.total_count, Some(MAX_UI_NODES + 50));
+    assert!(snap.ui.truncated);
+    assert_eq!(snap.logs.entries.len(), MAX_LOG_ENTRIES);
+    assert!(snap.logs.truncated);
+    assert!(snap.redacted);
+    assert!(snap.logs.entries[0].message.contains("<REDACTED:api_key>"));
+    assert!(!snap.logs.entries[0].message.contains("sk-proj-"));
+
+    // Post-collect denylist check catches a PID that resolves to sing-box.exe.
+    let denied_collector = MockCollector {
+        extra_nodes: 3,
+        secret_log: false,
+        discover_denied_exe: true,
+    };
+    let mut bad_snap = Snapshot::new(
+        TargetMeta {
+            label: "pid-9999".into(),
+            kind: TargetKind::Native,
+            pid: Some(9999),
+            ..TargetMeta::default()
+        },
+        "2026-11-28T02:45:00Z",
+    );
+    let err = run_collectors(&[&denied_collector], &opts, &mut bad_snap).unwrap_err();
+    assert!(matches!(err, CollectorError::DeniedTarget { .. }));
+    assert!(bad_snap.ui.nodes.is_empty());
+
+    // JSON round-trip & helpers check.
+    let json = render_json(&snap, false).expect("json");
+    let roundtrip: Snapshot = serde_json::from_str(&json).expect("deserialize");
+    assert_eq!(roundtrip.target.label, "Demo");
+    assert_eq!(slugify("Acme — Orders (Prod)!"), "acme-orders-prod");
+    assert_eq!(
+        SectionMask::from_csv("ui,network").unwrap(),
+        SectionMask {
+            ui: true,
+            logs: false,
+            network: true,
+            storage: false
+        }
+    );
+    assert!(SectionMask::from_csv("bogus").is_err());
+}
+
+struct FailingCollector;
+
+impl Collector for FailingCollector {
+    fn name(&self) -> &'static str {
+        "flaky-cdp"
+    }
+
+    fn collect(&self, _opts: &CaptureOptions, _out: &mut Snapshot) -> Result<(), CollectorError> {
+        Err(CollectorError::Timeout {
+            collector: self.name().into(),
+            timeout_ms: 5000,
+        })
+    }
+}
+
+#[test]
+fn partial_collector_failure_records_warning_and_tiny_budget_is_bounded() {
+    let ok = MockCollector {
+        extra_nodes: 2,
+        secret_log: false,
+        discover_denied_exe: false,
+    };
+    let flaky = FailingCollector;
+    let mut snap = Snapshot::new(
+        TargetMeta {
+            label: "Hybrid".into(),
+            kind: TargetKind::Hybrid,
+            ..TargetMeta::default()
+        },
+        "2026-11-28T02:45:00Z",
+    );
+    let opts = CaptureOptions {
+        redact: false,
+        ..CaptureOptions::default()
+    };
+
+    run_collectors(&[&flaky, &ok], &opts, &mut snap).expect("partial success should succeed");
+    assert_eq!(snap.ui.nodes.len(), 2);
+    assert!(!snap.redacted);
+    assert_eq!(snap.warnings.len(), 1);
+    assert!(snap.warnings[0].contains("flaky-cdp"));
+
+    // All collectors failing returns Err.
+    let mut snap_fail = Snapshot::new(TargetMeta::default(), "2026-11-28T02:45:00Z");
+    assert!(matches!(
+        run_collectors(&[&flaky], &opts, &mut snap_fail),
+        Err(CollectorError::Timeout { .. })
+    ));
+
+    // Tiny budgets never panic or exceed their limit.
+    for budget in [1, 10, 50, 200] {
+        let out = render_text(
+            &snap,
+            &RenderOptions {
+                sections: SectionMask::all(),
+                budget_chars: Some(budget),
+                ..RenderOptions::default()
+            },
+        );
+        assert!(out.chars().count() <= budget, "budget {budget} exceeded");
+    }
+}

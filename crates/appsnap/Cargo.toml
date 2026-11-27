@@ -1,0 +1,16 @@
+[package]
+name = "appsnap"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "CLI and MCP entrypoint for appsnap."
+
+[dependencies]
+appsnap-cdp.workspace = true
+appsnap-core.workspace = true
+appsnap-mcp.workspace = true
+appsnap-native.workspace = true
+
+[lints]
+workspace = true

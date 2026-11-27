@@ -1,0 +1,5 @@
+/target
+**/*.rs.bk
+*.appsnap.txt
+.DS_Store
+Thumbs.db

@@ -1,0 +1,13 @@
+[package]
+name = "appsnap-cdp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Pure-Rust loopback Chrome DevTools Protocol (CDP) collectors for appsnap."
+
+[dependencies]
+appsnap-core.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,34 @@
+//! Core intermediate representation (IR), collector contract, safety guardrails
+//! (ADR-006 denylist and default-on secret redaction), compact budgeted text
+//! renderer, structured diff engine, and local snapshot store for `appsnap`.
+
+pub mod collector;
+pub mod denylist;
+pub mod diff;
+pub mod model;
+pub mod redact;
+pub mod render;
+pub mod store;
+
+pub use collector::{Collector, CollectorError, run_collectors};
+pub use denylist::{
+    check_path, check_process, check_target_descriptor, check_target_meta, filter_targets,
+    is_denied_descriptor, is_denied_path, is_denied_process_name, is_denied_text,
+};
+pub use diff::{DiffKind, DiffLine, SnapshotDiff, diff_snapshots, diff_text_lines, render_diff};
+pub use model::{
+    CaptureOptions, DEFAULT_BUDGET_CHARS, DEFAULT_TIMEOUT_MS, LogEntry, LogLevel, LogsSection,
+    MAX_FRAME_BYTES, MAX_LOG_ENTRIES, MAX_NETWORK_ENTRIES, MAX_STORAGE_ITEMS, MAX_UI_NODES,
+    MAX_VALUE_RENDER_CHARS, NetRequest, NetworkSection, SCHEMA_VERSION, SectionMask, Snapshot,
+    SocketEntry, StorageItem, StorageKind, StorageSection, TargetDescriptor, TargetKind,
+    TargetMeta, UiNode, UiSection, slugify,
+};
+pub use redact::{
+    classify_secret_value, is_sensitive_header, is_sensitive_key, redact_key_value,
+    redact_snapshot, redact_text, redact_url,
+};
+pub use render::{RenderOptions, render_json, render_text};
+pub use store::{
+    Clock, DEFAULT_GC_MAX_AGE_DAYS, DEFAULT_GC_MAX_BYTES, FixedClock, GcPolicy, GcReport,
+    HistoryEntry, SavedSnapshot, SnapshotStore, StoreError, SystemClock,
+};
