@@ -125,7 +125,9 @@ impl NativeCollector {
                 }
                 Ok(Some(resolved.clone()))
             }
-            NativeTarget::Pid(pid) => resolve_native_target(&NativeTargetQuery::ByPid(*pid)).map(Some),
+            NativeTarget::Pid(pid) => {
+                resolve_native_target(&NativeTargetQuery::ByPid(*pid)).map(Some)
+            }
             NativeTarget::Query(q) => resolve_native_target(q).map(Some),
             NativeTarget::None { label } => {
                 if is_denied_text(label) {

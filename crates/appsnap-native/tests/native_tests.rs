@@ -5,6 +5,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use appsnap_core::denylist::is_denied_descriptor;
@@ -12,18 +13,26 @@ use appsnap_core::{
     CaptureOptions, CollectorError, LogLevel, RenderOptions, SectionMask, Snapshot, SocketEntry,
     StorageKind, TargetMeta, render_text, run_collectors,
 };
-use appsnap_native::logs::{ChildLogBuffer, parse_log_line, spawn_managed_child_with_sinks, tail_log_file};
-use appsnap_native::network::{collect_all_sockets_filtered, collect_sockets_for_pids, filter_sockets};
-use appsnap_native::process::{
-    NativeTargetQuery, cdp_endpoint_from_cmdline, denied_process_pids, discover_native_targets,
-    extract_remote_debugging_port, inspect_process, resolve_native_target,
+use appsnap_native::NativeCollector;
+use appsnap_native::logs::{
+    ChildLogBuffer, parse_log_line, spawn_managed_child_with_sinks, tail_log_file,
 };
-use appsnap_native::sqlite::{inspect_sqlite_readonly, is_sqlite_file};
+use appsnap_native::network::{
+    collect_all_sockets_filtered, collect_sockets_for_pids, filter_sockets,
+    merge_socket_query_results,
+};
+use appsnap_native::process::{
+    MAX_WINDOW_TITLE_CHARS, NativeTargetQuery, ProcessInfo, ResolvedNativeTarget,
+    cdp_endpoint_from_cmdline, clamp_window_text_len, denied_process_pids, discover_native_targets,
+    extract_remote_debugging_port, inspect_process, is_headless_enum_windows_error,
+    resolve_native_target,
+};
+use appsnap_native::sqlite::{MAX_WAL_OVERLAY_BYTES, inspect_sqlite_readonly, is_sqlite_file};
 use appsnap_native::storage::scan_storage_dirs;
 use appsnap_native::uia::{
     collect_window_ui, is_empty_layout_wrapper, map_control_type_id, should_skip_chrome_node,
+    try_acquire_worker_slot,
 };
-use appsnap_native::NativeCollector;
 use tempfile::tempdir;
 
 // ---------------------------------------------------------------------------
@@ -52,7 +61,8 @@ fn adr006_refuses_denied_targets_and_paths() {
     assert!(matches!(err, CollectorError::DeniedTarget { .. }));
 
     let denied_dir = PathBuf::from(r"C:\Users\User\Tools\singbox-watch");
-    let err = scan_storage_dirs(&[denied_dir], 100).expect_err("denied storage dir must be refused");
+    let err =
+        scan_storage_dirs(&[denied_dir], 100).expect_err("denied storage dir must be refused");
     assert!(matches!(err, CollectorError::DeniedTarget { .. }));
 
     let denied_db = PathBuf::from(r"C:\Users\User\Tools\sing-box\cache.db");
@@ -126,10 +136,22 @@ fn extracts_remote_debugging_port_variants() {
     );
 
     // Invalid / disabled / missing cases.
-    assert_eq!(extract_remote_debugging_port("app.exe --remote-debugging-port=0"), None);
-    assert_eq!(extract_remote_debugging_port("app.exe --remote-debugging-port=70000"), None);
-    assert_eq!(extract_remote_debugging_port("app.exe --remote-debugging-port=abc"), None);
-    assert_eq!(extract_remote_debugging_port("app.exe --other-flag=9222"), None);
+    assert_eq!(
+        extract_remote_debugging_port("app.exe --remote-debugging-port=0"),
+        None
+    );
+    assert_eq!(
+        extract_remote_debugging_port("app.exe --remote-debugging-port=70000"),
+        None
+    );
+    assert_eq!(
+        extract_remote_debugging_port("app.exe --remote-debugging-port=abc"),
+        None
+    );
+    assert_eq!(
+        extract_remote_debugging_port("app.exe --other-flag=9222"),
+        None
+    );
     assert_eq!(cdp_endpoint_from_cmdline("app.exe --no-cdp"), None);
 }
 
@@ -180,7 +202,11 @@ fn tail_log_file_bounds_bytes_and_lines_and_drops_partial_head() {
     assert_eq!(entries.len(), 5);
     assert!(total_seen >= 5);
     assert!(
-        entries.last().expect("last").message.contains("line number 200"),
+        entries
+            .last()
+            .expect("last")
+            .message
+            .contains("line number 200"),
         "must keep newest line"
     );
     // Ensure no line was truncated mid-prefix.
@@ -251,8 +277,14 @@ fn child_log_buffer_evicts_oldest_and_tees_real_process() {
 
     let teed_out = String::from_utf8_lossy(&out_sink.0.lock().unwrap()).into_owned();
     let teed_err = String::from_utf8_lossy(&err_sink.0.lock().unwrap()).into_owned();
-    assert!(teed_out.contains("stdout-hello-appsnap"), "stdout tee: {teed_out}");
-    assert!(teed_err.contains("stderr-boom-appsnap"), "stderr tee: {teed_err}");
+    assert!(
+        teed_out.contains("stdout-hello-appsnap"),
+        "stdout tee: {teed_out}"
+    );
+    assert!(
+        teed_err.contains("stderr-boom-appsnap"),
+        "stderr tee: {teed_err}"
+    );
 
     let (captured, _, _) = child_buf.snapshot_entries();
     assert!(
@@ -262,9 +294,9 @@ fn child_log_buffer_evicts_oldest_and_tees_real_process() {
         "captured stdout missing: {captured:?}"
     );
     assert!(
-        captured
-            .iter()
-            .any(|e| e.source == "stderr" && e.level == LogLevel::Error && e.message.contains("stderr-boom-appsnap")),
+        captured.iter().any(|e| e.source == "stderr"
+            && e.level == LogLevel::Error
+            && e.message.contains("stderr-boom-appsnap")),
         "captured stderr error missing: {captured:?}"
     );
 }
@@ -336,9 +368,10 @@ fn ip_helper_discovers_own_loopback_listener_and_excludes_denied() {
 
     let sockets = collect_sockets_for_pids(&[my_pid]).expect("collect own sockets");
     assert!(
-        sockets
-            .iter()
-            .any(|s| s.proto == "tcp" && s.state == "LISTEN" && s.local == local_addr && s.pid == my_pid),
+        sockets.iter().any(|s| s.proto == "tcp"
+            && s.state == "LISTEN"
+            && s.local == local_addr
+            && s.pid == my_pid),
         "expected listening socket {local_addr} for pid {my_pid}, got {sockets:?}"
     );
 
@@ -410,9 +443,19 @@ fn sqlite_readonly_inspector_reads_tables_and_wal_without_mutating_disk() {
         .iter()
         .find(|t| t.name == "users")
         .expect("users table");
-    assert_eq!(users.row_count, 6, "must reflect committed WAL frame and ignore uncommitted frame");
-    assert!(!dir.path().join("app.db-shm").exists(), "must never create -shm");
-    assert_eq!(fs::read(&wal_path).expect("re-read wal"), wal_bytes, "must never mutate -wal");
+    assert_eq!(
+        users.row_count, 6,
+        "must reflect committed WAL frame and ignore uncommitted frame"
+    );
+    assert!(
+        !dir.path().join("app.db-shm").exists(),
+        "must never create -shm"
+    );
+    assert_eq!(
+        fs::read(&wal_path).expect("re-read wal"),
+        wal_bytes,
+        "must never mutate -wal"
+    );
 }
 
 #[test]
@@ -421,7 +464,11 @@ fn storage_dir_scanner_inspects_sqlite_files_and_skips_denied_subdirs() {
     let app_data = dir.path().join("appdata");
     fs::create_dir_all(app_data.join("sub")).expect("mkdir");
     fs::write(app_data.join("settings.json"), r#"{"theme":"dark"}"#).expect("write json");
-    fs::write(app_data.join("sub").join("state.sqlite"), build_fixture_sqlite_db()).expect("write db");
+    fs::write(
+        app_data.join("sub").join("state.sqlite"),
+        build_fixture_sqlite_db(),
+    )
+    .expect("write db");
 
     // Nested ADR-006 path inside storage dir must be skipped silently.
     let denied_nested = app_data.join("Tools").join("sing-box");
@@ -432,7 +479,11 @@ fn storage_dir_scanner_inspects_sqlite_files_and_skips_denied_subdirs() {
         scan_storage_dirs(std::slice::from_ref(&app_data), 100).expect("scan");
     assert!(!truncated);
     assert_eq!(total, 2);
-    assert!(items.iter().all(|i| !i.key.to_ascii_lowercase().contains("sing-box")));
+    assert!(
+        items
+            .iter()
+            .all(|i| !i.key.to_ascii_lowercase().contains("sing-box"))
+    );
 
     let sql_item = items
         .iter()
@@ -483,12 +534,16 @@ fn native_discovery_process_inspection_and_safe_uia_smoke() {
     assert!(me.exe_path.is_some());
     assert!(me.memory_bytes.unwrap_or(0) > 0);
 
-    // 2. Discover visible native targets and verify ADR-006 filtering.
+    // 2. Discover visible native targets and verify ADR-006 filtering and detail format.
     let targets = discover_native_targets().expect("discover native targets");
     for t in &targets {
         assert!(
             !is_denied_descriptor(t),
             "ADR-006 target leaked into discovery: {t:?}"
+        );
+        assert!(
+            !t.detail.contains("(pid "),
+            "TargetDescriptor.detail must not duplicate PID: {t:?}"
         );
     }
 
@@ -558,7 +613,10 @@ fn native_collector_end_to_end_pipeline_with_redaction() {
     assert!(snap.logs.entries.len() >= 3);
     let rendered = render_text(&snap, &RenderOptions::default());
     assert!(rendered.contains("server started on loopback"));
-    assert!(rendered.contains("<REDACTED:header>"), "rendered:\n{rendered}");
+    assert!(
+        rendered.contains("<REDACTED:header>"),
+        "rendered:\n{rendered}"
+    );
     assert!(rendered.contains("<REDACTED:jwt>"), "rendered:\n{rendered}");
     assert!(!rendered.contains("supersecretvalue123456"));
     assert!(!rendered.contains("signature_part_xyz"));
@@ -630,8 +688,16 @@ con.close()
 
     let wal_before = fs::read(dir.path().join("snapshot.sqlite-wal")).ok();
     let summary = inspect_sqlite_readonly(&snap_db).expect("inspect real sqlite3 db");
-    let items = summary.tables.iter().find(|t| t.name == "items").expect("items table");
-    let kv = summary.tables.iter().find(|t| t.name == "kv").expect("kv WITHOUT ROWID table");
+    let items = summary
+        .tables
+        .iter()
+        .find(|t| t.name == "items")
+        .expect("items table");
+    let kv = summary
+        .tables
+        .iter()
+        .find(|t| t.name == "kv")
+        .expect("kv WITHOUT ROWID table");
     assert_eq!(items.row_count, 4);
     assert_eq!(kv.row_count, 2);
     assert!(
@@ -644,6 +710,227 @@ con.close()
             before
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Wave 5 Remediation Regression Tests (P0 #3, P1 #6/#7, P2 #10/#11/#12, QA #2/#4)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn non_file_and_symlink_paths_are_rejected_by_log_and_sqlite_inspectors() {
+    let dir = tempdir().expect("tempdir");
+
+    // Passing a directory instead of a regular file must be rejected cleanly.
+    let err = tail_log_file(dir.path(), 10, 1024).expect_err("dir must be rejected");
+    assert!(matches!(err, CollectorError::Unsupported(_)));
+    assert!(!is_sqlite_file(dir.path()));
+    let err = inspect_sqlite_readonly(dir.path()).expect_err("dir must be rejected");
+    assert!(matches!(err, CollectorError::Unsupported(_)));
+
+    let real_log = dir.path().join("real.log");
+    fs::write(&real_log, "INFO hello\n").expect("write log");
+    let real_db = dir.path().join("real.db");
+    fs::write(&real_db, build_fixture_sqlite_db()).expect("write db");
+    let real_wal = dir.path().join("other.wal");
+    fs::write(
+        &real_wal,
+        build_fixture_wal(&[(2, build_leaf_table_page(9), 6)]),
+    )
+    .expect("write wal");
+
+    let log_link = dir.path().join("link.log");
+    let db_link = dir.path().join("link.db");
+    let wal_link = dir.path().join("real.db-wal");
+
+    #[cfg(windows)]
+    let mk_symlink =
+        |src: &std::path::Path, dst: &std::path::Path| std::os::windows::fs::symlink_file(src, dst);
+    #[cfg(unix)]
+    let mk_symlink =
+        |src: &std::path::Path, dst: &std::path::Path| std::os::unix::fs::symlink(src, dst);
+
+    // On Windows, creating file symlinks may require Developer Mode or elevation.
+    if mk_symlink(&real_log, &log_link).is_ok() {
+        let err = tail_log_file(&log_link, 10, 1024).expect_err("symlink log must be refused");
+        assert!(matches!(err, CollectorError::Unsupported(_)));
+    }
+    if mk_symlink(&real_db, &db_link).is_ok() {
+        assert!(
+            !is_sqlite_file(&db_link),
+            "symlink sqlite must return false"
+        );
+        let err = inspect_sqlite_readonly(&db_link).expect_err("symlink db must be refused");
+        assert!(matches!(err, CollectorError::Unsupported(_)));
+    }
+    if mk_symlink(&real_wal, &wal_link).is_ok() {
+        let summary = inspect_sqlite_readonly(&real_db).expect("db itself is readable");
+        assert!(
+            !summary.wal_applied,
+            "symlinked -wal sidecar must be ignored"
+        );
+        let users = summary
+            .tables
+            .iter()
+            .find(|t| t.name == "users")
+            .expect("users");
+        assert_eq!(users.row_count, 3);
+    }
+}
+
+#[test]
+fn sqlite_oversized_wal_is_bounded_and_ignored() {
+    let dir = tempdir().expect("tempdir");
+    let db_path = dir.path().join("bounded.db");
+    fs::write(&db_path, build_fixture_sqlite_db()).expect("write db");
+
+    let wal_path = dir.path().join("bounded.db-wal");
+    let wal_file = fs::File::create(&wal_path).expect("create wal");
+    wal_file
+        .set_len((MAX_WAL_OVERLAY_BYTES + 4096) as u64)
+        .expect("set oversized len");
+    drop(wal_file);
+
+    let summary = inspect_sqlite_readonly(&db_path).expect("inspect db with oversized wal");
+    assert!(
+        !summary.wal_applied,
+        "oversized WAL exceeding MAX_WAL_OVERLAY_BYTES must be safely ignored"
+    );
+    let users = summary
+        .tables
+        .iter()
+        .find(|t| t.name == "users")
+        .expect("users");
+    assert_eq!(users.row_count, 3);
+}
+
+#[test]
+fn enum_windows_hardening_clamps_title_length_and_classifies_headless_errors() {
+    assert_eq!(clamp_window_text_len(-1, MAX_WINDOW_TITLE_CHARS), 0);
+    assert_eq!(clamp_window_text_len(i32::MIN, MAX_WINDOW_TITLE_CHARS), 0);
+    assert_eq!(clamp_window_text_len(0, MAX_WINDOW_TITLE_CHARS), 0);
+    assert_eq!(clamp_window_text_len(42, MAX_WINDOW_TITLE_CHARS), 42);
+    assert_eq!(
+        clamp_window_text_len(i32::MAX, MAX_WINDOW_TITLE_CHARS),
+        MAX_WINDOW_TITLE_CHARS
+    );
+
+    assert!(is_headless_enum_windows_error(0)); // NO_ERROR
+    assert!(is_headless_enum_windows_error(5)); // ERROR_ACCESS_DENIED
+    assert!(is_headless_enum_windows_error(87)); // ERROR_INVALID_PARAMETER
+    assert!(is_headless_enum_windows_error(1400)); // ERROR_INVALID_WINDOW_HANDLE
+    assert!(!is_headless_enum_windows_error(18)); // stale ERROR_NO_MORE_FILES
+    assert!(!is_headless_enum_windows_error(9999));
+}
+
+#[test]
+fn merge_socket_query_results_degrades_ipv6_failures_gracefully() {
+    let v4_sock = SocketEntry {
+        proto: "tcp".into(),
+        state: "LISTEN".into(),
+        local: "127.0.0.1:8080".into(),
+        remote: None,
+        pid: 123,
+    };
+    let v6_sock = SocketEntry {
+        proto: "tcp6".into(),
+        state: "LISTEN".into(),
+        local: "[::1]:8080".into(),
+        remote: None,
+        pid: 123,
+    };
+
+    // IPv4 succeeds while IPv6 fails (host with IPv6 disabled): must still return IPv4 sockets.
+    let res = merge_socket_query_results(
+        Ok(vec![v4_sock.clone()]),
+        Ok(vec![]),
+        Err(CollectorError::Other("ipv6 tcp unavailable".into())),
+        Err(CollectorError::Other("ipv6 udp unavailable".into())),
+    )
+    .expect("IPv4 success must degrade IPv6 failure");
+    assert_eq!(res, vec![v4_sock]);
+
+    // IPv4 fails while IPv6 succeeds: must return IPv6 sockets.
+    let res_v6 = merge_socket_query_results(
+        Err(CollectorError::Other("ipv4 tcp unavailable".into())),
+        Err(CollectorError::Other("ipv4 udp unavailable".into())),
+        Ok(vec![v6_sock.clone()]),
+        Ok(vec![]),
+    )
+    .expect("IPv6 success must succeed");
+    assert_eq!(res_v6, vec![v6_sock]);
+
+    // All four fail: must return Err.
+    let err = merge_socket_query_results(
+        Err(CollectorError::Other("e1".into())),
+        Err(CollectorError::Other("e2".into())),
+        Err(CollectorError::Other("e3".into())),
+        Err(CollectorError::Other("e4".into())),
+    )
+    .expect_err("all failures must error");
+    assert!(err.to_string().contains("e1"));
+}
+
+#[test]
+fn uia_worker_slot_enforces_concurrency_cap_and_releases_on_drop() {
+    let counter = AtomicUsize::new(0);
+    let s1 = try_acquire_worker_slot(&counter, 2).expect("slot 1");
+    let s2 = try_acquire_worker_slot(&counter, 2).expect("slot 2");
+    assert_eq!(counter.load(Ordering::Acquire), 2);
+    assert!(
+        try_acquire_worker_slot(&counter, 2).is_none(),
+        "must reject when worker limit reached"
+    );
+
+    drop(s1);
+    assert_eq!(counter.load(Ordering::Acquire), 1);
+    let s3 = try_acquire_worker_slot(&counter, 2).expect("slot 3 after release");
+    assert_eq!(counter.load(Ordering::Acquire), 2);
+
+    drop(s2);
+    drop(s3);
+    assert_eq!(counter.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn child_log_buffer_stamps_utc_timestamps() {
+    let buf = ChildLogBuffer::new(8);
+    buf.push_line("stdout", "hello from child");
+    let (entries, _, _) = buf.snapshot_entries();
+    assert_eq!(entries.len(), 1);
+    let ts = entries[0]
+        .timestamp
+        .as_deref()
+        .expect("ChildLogBuffer must stamp UTC timestamp");
+    assert!(
+        ts.ends_with('Z') && ts.len() == 13,
+        "expected HH:MM:SS.mmmZ UTC timestamp, got `{ts}`"
+    );
+}
+
+#[test]
+fn target_descriptor_detail_omits_redundant_pid() {
+    let resolved = ResolvedNativeTarget {
+        pid: 4242,
+        hwnd: Some(0x1234),
+        title: Some("Demo App".to_string()),
+        window_rect: Some((0, 0, 800, 600)),
+        process: ProcessInfo {
+            pid: 4242,
+            parent_pid: None,
+            name: "demo.exe".to_string(),
+            exe_path: Some(r"C:\Apps\demo.exe".to_string()),
+            command_line: None,
+            memory_bytes: Some(1024),
+            cdp_port: Some(9222),
+            child_pids: Vec::new(),
+        },
+        cdp_endpoint: Some("http://127.0.0.1:9222".to_string()),
+    };
+
+    let desc = resolved.to_descriptor();
+    assert_eq!(desc.pid, Some(4242));
+    assert_eq!(desc.detail, "demo.exe [cdp: http://127.0.0.1:9222]");
+    assert!(!desc.detail.contains("(pid "));
 }
 
 // ---------------------------------------------------------------------------
@@ -671,9 +958,30 @@ fn build_fixture_sqlite_db() -> Vec<u8> {
 
     // Page 1: sqlite_schema leaf B-tree starting at byte 100.
     let schema_cells = vec![
-        build_schema_cell(1, "table", "users", "users", 2, "CREATE TABLE users(id INT)"),
-        build_schema_cell(2, "table", "orders", "orders", 3, "CREATE TABLE orders(id INT)"),
-        build_schema_cell(3, "table", "empty_tbl", "empty_tbl", 6, "CREATE TABLE empty_tbl(id INT)"),
+        build_schema_cell(
+            1,
+            "table",
+            "users",
+            "users",
+            2,
+            "CREATE TABLE users(id INT)",
+        ),
+        build_schema_cell(
+            2,
+            "table",
+            "orders",
+            "orders",
+            3,
+            "CREATE TABLE orders(id INT)",
+        ),
+        build_schema_cell(
+            3,
+            "table",
+            "empty_tbl",
+            "empty_tbl",
+            6,
+            "CREATE TABLE empty_tbl(id INT)",
+        ),
         build_schema_cell(
             4,
             "table",
@@ -774,7 +1082,11 @@ fn write_leaf_page(page: &mut [u8], header_off: usize, cells: &[Vec<u8>]) {
         let ptr_off = header_off + 8 + idx * 2;
         page[ptr_off..ptr_off + 2].copy_from_slice(&(content_pos as u16).to_be_bytes());
     }
-    let start_u16 = if content_pos == 65536 { 0 } else { content_pos as u16 };
+    let start_u16 = if content_pos == 65536 {
+        0
+    } else {
+        content_pos as u16
+    };
     page[header_off + 5..header_off + 7].copy_from_slice(&start_u16.to_be_bytes());
 }
 

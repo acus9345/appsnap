@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -20,7 +20,7 @@ const WAL_MAGIC_BE: u32 = 0x377f_0683;
 /// Safety cap on total pages traversed per SQLite database inspection.
 const MAX_SQLITE_PAGES_VISITED: usize = 50_000;
 /// Safety cap on WAL bytes loaded into the in-memory page overlay (16 MiB).
-const MAX_WAL_OVERLAY_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_WAL_OVERLAY_BYTES: usize = 16 * 1024 * 1024;
 /// Safety cap on tables reported per SQLite database.
 const MAX_TABLES_PER_DB: usize = 256;
 
@@ -41,10 +41,24 @@ pub struct SqliteSummary {
     pub truncated: bool,
 }
 
-/// Returns `true` if `path` is a readable regular file starting with the 16-byte
-/// SQLite 3 magic header (`"SQLite format 3\0"`).
+/// Returns `true` if `path` is a readable non-symlink regular file starting
+/// with the 16-byte SQLite 3 magic header (`"SQLite format 3\0"`).
 #[must_use]
 pub fn is_sqlite_file(path: &Path) -> bool {
+    if check_path(path).is_err() {
+        return false;
+    }
+    let Ok(sym_meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+        return false;
+    }
+    if let Ok(canon) = fs::canonicalize(path)
+        && check_path(&canon).is_err()
+    {
+        return false;
+    }
     let Ok(mut file) = File::open(path) else {
         return false;
     };
@@ -56,6 +70,23 @@ pub fn is_sqlite_file(path: &Path) -> bool {
 /// row counts without ever creating or modifying WAL/SHM/journal files.
 pub fn inspect_sqlite_readonly(path: &Path) -> Result<SqliteSummary, CollectorError> {
     check_path(path)?;
+
+    let sym_meta = fs::symlink_metadata(path)?;
+    if sym_meta.file_type().is_symlink() {
+        return Err(CollectorError::Unsupported(format!(
+            "refusing to follow symlink database path `{}`",
+            path.display()
+        )));
+    }
+    if !sym_meta.is_file() {
+        return Err(CollectorError::Unsupported(format!(
+            "database path `{}` is not a regular file",
+            path.display()
+        )));
+    }
+    if let Ok(canon) = fs::canonicalize(path) {
+        check_path(&canon)?;
+    }
 
     let mut reader = ReadOnlySqlite::open(path)?;
     let mut truncated = false;
@@ -149,7 +180,9 @@ impl ReadOnlySqlite {
 
     fn read_page(&mut self, page_no: u32) -> Result<Vec<u8>, CollectorError> {
         if page_no == 0 {
-            return Err(CollectorError::Protocol("SQLite page 0 is invalid".to_string()));
+            return Err(CollectorError::Protocol(
+                "SQLite page 0 is invalid".to_string(),
+            ));
         }
         if let Some(wal_page) = self.wal_overlay.get(&page_no) {
             return Ok(wal_page.clone());
@@ -509,19 +542,35 @@ fn load_wal_overlay_readonly(db_path: &Path, expected_page_size: u32) -> HashMap
     wal_os.push("-wal");
     let wal_path = PathBuf::from(wal_os);
 
-    let Ok(mut file) = File::open(&wal_path) else {
+    if check_path(&wal_path).is_err() {
+        return HashMap::new();
+    }
+    let Ok(sym_meta) = fs::symlink_metadata(&wal_path) else {
         return HashMap::new();
     };
-    let Ok(meta) = file.metadata() else {
+    if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
         return HashMap::new();
-    };
-    let wal_len = meta.len();
-    if wal_len < 32 || wal_len > MAX_WAL_OVERLAY_BYTES as u64 {
+    }
+    if let Ok(canon) = fs::canonicalize(&wal_path)
+        && check_path(&canon).is_err()
+    {
         return HashMap::new();
     }
 
-    let mut data = Vec::with_capacity(wal_len as usize);
-    if file.read_to_end(&mut data).is_err() || data.len() < 32 {
+    let Ok(file) = File::open(&wal_path) else {
+        return HashMap::new();
+    };
+    let wal_hint = file
+        .metadata()
+        .map_or(0usize, |m| (m.len() as usize).min(MAX_WAL_OVERLAY_BYTES));
+    let mut data = Vec::with_capacity(wal_hint);
+    if file
+        .take((MAX_WAL_OVERLAY_BYTES + 1) as u64)
+        .read_to_end(&mut data)
+        .is_err()
+        || data.len() < 32
+        || data.len() > MAX_WAL_OVERLAY_BYTES
+    {
         return HashMap::new();
     }
 
@@ -560,7 +609,8 @@ fn load_wal_overlay_readonly(db_path: &Path, expected_page_size: u32) -> HashMap
         let page_no = u32::from_be_bytes([frame_hdr[0], frame_hdr[1], frame_hdr[2], frame_hdr[3]]);
         let db_size_after_commit =
             u32::from_be_bytes([frame_hdr[4], frame_hdr[5], frame_hdr[6], frame_hdr[7]]);
-        let f_salt1 = u32::from_be_bytes([frame_hdr[8], frame_hdr[9], frame_hdr[10], frame_hdr[11]]);
+        let f_salt1 =
+            u32::from_be_bytes([frame_hdr[8], frame_hdr[9], frame_hdr[10], frame_hdr[11]]);
         let f_salt2 =
             u32::from_be_bytes([frame_hdr[12], frame_hdr[13], frame_hdr[14], frame_hdr[15]]);
         let f_s0 = u32::from_be_bytes([frame_hdr[16], frame_hdr[17], frame_hdr[18], frame_hdr[19]]);
