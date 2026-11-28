@@ -215,7 +215,11 @@ impl<'a> McpServer<'a> {
             "ping" => jsonrpc_result(id, json!({})),
             "tools/list" => self.handle_tools_list(id, params),
             "tools/call" => self.handle_tools_call(id, params),
-            other => jsonrpc_error(id.into(), METHOD_NOT_FOUND, format!("method not found: `{other}`")),
+            other => jsonrpc_error(
+                id.into(),
+                METHOD_NOT_FOUND,
+                format!("method not found: `{other}`"),
+            ),
         }
     }
 

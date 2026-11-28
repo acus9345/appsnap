@@ -196,29 +196,49 @@ pub fn read_frame<R: BufRead>(
             continue;
         }
 
-        if let Some(len_bytes) = strip_ascii_prefix_ignore_case(trimmed, b"content-length:") {
-            let len_str = std::str::from_utf8(trim_ascii_bytes(len_bytes)).map_err(|_| {
-                ReadFrameError::InvalidFraming {
-                    framing: Framing::ContentLength,
-                    message: "non-UTF-8 Content-Length".into(),
-                }
-            })?;
-            let content_length: usize = len_str.parse().map_err(|_| {
-                ReadFrameError::InvalidFraming {
-                    framing: Framing::ContentLength,
-                    message: format!("invalid Content-Length `{len_str}`"),
-                }
-            })?;
+        let is_content_length =
+            strip_ascii_prefix_ignore_case(trimmed, b"content-length:").is_some();
+        let is_content_type = strip_ascii_prefix_ignore_case(trimmed, b"content-type:").is_some();
+        if is_content_length || is_content_type {
+            let mut content_length: Option<usize> = None;
+            let mut header_count = 0usize;
+            let mut current_line = trimmed.to_vec();
 
-            // Drain remaining headers until the blank separator line.
-            let mut header_count = 1usize;
             loop {
+                header_count += 1;
+                if let Some(len_bytes) =
+                    strip_ascii_prefix_ignore_case(&current_line, b"content-length:")
+                {
+                    if content_length.is_some() {
+                        return Err(ReadFrameError::InvalidFraming {
+                            framing: Framing::ContentLength,
+                            message: "duplicate Content-Length header".into(),
+                        });
+                    }
+                    let len_str =
+                        std::str::from_utf8(trim_ascii_bytes(len_bytes)).map_err(|_| {
+                            ReadFrameError::InvalidFraming {
+                                framing: Framing::ContentLength,
+                                message: "non-UTF-8 Content-Length".into(),
+                            }
+                        })?;
+                    let parsed_len: usize =
+                        len_str
+                            .parse()
+                            .map_err(|_| ReadFrameError::InvalidFraming {
+                                framing: Framing::ContentLength,
+                                message: format!("invalid Content-Length `{len_str}`"),
+                            })?;
+                    content_length = Some(parsed_len);
+                }
+
                 if header_count >= MAX_HEADER_LINES {
                     return Err(ReadFrameError::InvalidFraming {
                         framing: Framing::ContentLength,
                         message: "too many header lines".into(),
                     });
                 }
+
                 let Some(hdr) =
                     read_bounded_line(reader, MAX_HEADER_LINE_BYTES, Framing::ContentLength)?
                 else {
@@ -227,11 +247,19 @@ pub fn read_frame<R: BufRead>(
                         message: "unexpected EOF inside Content-Length headers".into(),
                     });
                 };
-                header_count += 1;
-                if trim_ascii_bytes(&hdr).is_empty() {
+                let hdr_trimmed = trim_ascii_bytes(&hdr);
+                if hdr_trimmed.is_empty() {
                     break;
                 }
+                current_line = hdr_trimmed.to_vec();
             }
+
+            let Some(content_length) = content_length else {
+                return Err(ReadFrameError::InvalidFraming {
+                    framing: Framing::ContentLength,
+                    message: "missing Content-Length header".into(),
+                });
+            };
 
             if content_length > max_bytes {
                 drain_exact(reader, content_length)?;
@@ -260,12 +288,11 @@ pub fn read_frame<R: BufRead>(
             return Ok(Some((Framing::ContentLength, text)));
         }
 
-        let text = String::from_utf8(trimmed.to_vec()).map_err(|source| {
-            ReadFrameError::InvalidUtf8 {
+        let text =
+            String::from_utf8(trimmed.to_vec()).map_err(|source| ReadFrameError::InvalidUtf8 {
                 framing: Framing::Newline,
                 source,
-            }
-        })?;
+            })?;
         return Ok(Some((Framing::Newline, text)));
     }
 }

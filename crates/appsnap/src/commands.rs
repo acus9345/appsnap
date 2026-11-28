@@ -1,16 +1,16 @@
 //! Subcommand handlers for `appsnap`.
 
 use std::fmt::Write as _;
-use std::fs::{self, File};
-use std::io::{self, Write as _};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use appsnap_core::{
     CaptureOptions, CollectorError, GcPolicy, GcReport, HistoryEntry, LogLevel, MAX_FRAME_BYTES,
-    RenderOptions, Snapshot, SnapshotStore, StoreError, TargetDescriptor, denylist,
-    diff_snapshots, diff_text_lines, render_diff, render_json, render_text,
+    RenderOptions, Snapshot, SnapshotStore, StoreError, TargetDescriptor, denylist, diff_snapshots,
+    diff_text_lines, render_diff, render_json, render_text,
 };
 use appsnap_mcp::{McpBackend, McpError, serve_stdio};
 use appsnap_native::{ChildLogBuffer, spawn_managed_child_with_sinks};
@@ -403,10 +403,7 @@ fn cmd_run<W: io::Write>(
         };
         write_output_file_atomic(out_path, content.as_bytes())?;
 
-        let id = saved
-            .as_ref()
-            .map(|s| s.id.as_str())
-            .unwrap_or("unsaved");
+        let id = saved.as_ref().map(|s| s.id.as_str()).unwrap_or("unsaved");
         let summary = build_one_line_summary(&snapshot, id, content.len() as u64);
         if args.json {
             let payload = json!({
@@ -479,7 +476,7 @@ fn cmd_gc<W: io::Write>(
 
 fn format_targets_text(targets: &[TargetDescriptor]) -> String {
     if targets.is_empty() {
-        return "(no targets found)".to_string();
+        return "(no targets found; try `appsnap see --pid <PID>`, `--cdp <ENDPOINT>`, `--log <PATH>`, or `--storage-dir <DIR>`)".to_string();
     }
     let mut out = String::new();
     for (idx, t) in targets.iter().enumerate() {
@@ -491,7 +488,11 @@ fn format_targets_text(targets: &[TargetDescriptor]) -> String {
             let _ = write!(out, " — {}", t.detail);
         }
         if let Some(pid) = t.pid {
-            let _ = write!(out, " (pid={pid})");
+            let pid_paren = format!("(pid {pid})");
+            let pid_eq = format!("pid={pid}");
+            if !t.detail.contains(&pid_paren) && !t.detail.contains(&pid_eq) {
+                let _ = write!(out, " (pid={pid})");
+            }
         }
         if let Some(ep) = t.cdp_endpoint.as_deref() {
             let _ = write!(out, " (cdp={ep})");
@@ -567,6 +568,7 @@ fn build_one_line_summary(snapshot: &Snapshot, id: &str, size_bytes: u64) -> Str
     line
 }
 
+#[derive(Debug)]
 enum LoadedSnapshot {
     Structured(Box<Snapshot>),
     Text(String),
@@ -575,15 +577,23 @@ enum LoadedSnapshot {
 fn load_snapshot_ref(store: &SnapshotStore, reference: &str) -> Result<LoadedSnapshot, CliError> {
     let trimmed = reference.trim();
     if trimmed.is_empty() {
-        return Err(CliError::Usage("snapshot reference must not be empty".to_string()));
+        return Err(CliError::Usage(
+            "snapshot reference must not be empty".to_string(),
+        ));
+    }
+    if trimmed.contains('\0') {
+        return Err(CliError::Usage(
+            "snapshot reference must not contain NUL bytes".to_string(),
+        ));
     }
 
     let path = resolve_snapshot_path(store, trimmed)?;
     denylist::check_path(&path)?;
 
-    let meta = fs::metadata(&path)
-        .map_err(|e| CliError::Other(format!("failed to read snapshot `{}`: {e}", path.display())))?;
-    if !meta.is_file() {
+    let meta = fs::symlink_metadata(&path).map_err(|e| {
+        CliError::Other(format!("failed to read snapshot `{}`: {e}", path.display()))
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
         return Err(CliError::Other(format!(
             "snapshot `{}` is not a regular file",
             path.display()
@@ -597,8 +607,22 @@ fn load_snapshot_ref(store: &SnapshotStore, reference: &str) -> Result<LoadedSna
         )));
     }
 
-    let bytes = fs::read(&path)
-        .map_err(|e| CliError::Other(format!("failed to read snapshot `{}`: {e}", path.display())))?;
+    let file = File::open(&path).map_err(|e| {
+        CliError::Other(format!("failed to read snapshot `{}`: {e}", path.display()))
+    })?;
+    let mut bytes = Vec::new();
+    file.take((MAX_FRAME_BYTES as u64) + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| {
+            CliError::Other(format!("failed to read snapshot `{}`: {e}", path.display()))
+        })?;
+    if bytes.len() > MAX_FRAME_BYTES {
+        return Err(CliError::Other(format!(
+            "snapshot `{}` exceeds maximum readable size of {} bytes",
+            path.display(),
+            MAX_FRAME_BYTES
+        )));
+    }
 
     let is_json_ext = path
         .extension()
@@ -607,7 +631,10 @@ fn load_snapshot_ref(store: &SnapshotStore, reference: &str) -> Result<LoadedSna
 
     if is_json_ext {
         let snap: Snapshot = serde_json::from_slice(&bytes).map_err(|e| {
-            CliError::Other(format!("invalid snapshot JSON in `{}`: {e}", path.display()))
+            CliError::Other(format!(
+                "invalid snapshot JSON in `{}`: {e}",
+                path.display()
+            ))
         })?;
         denylist::check_target_meta(&snap.target)?;
         return Ok(LoadedSnapshot::Structured(Box::new(snap)));
@@ -619,25 +646,49 @@ fn load_snapshot_ref(store: &SnapshotStore, reference: &str) -> Result<LoadedSna
     }
 
     let text = String::from_utf8(bytes).map_err(|e| {
-        CliError::Other(format!("snapshot `{}` is not valid UTF-8: {e}", path.display()))
+        CliError::Other(format!(
+            "snapshot `{}` is not valid UTF-8: {e}",
+            path.display()
+        ))
     })?;
-    if !text.trim_start_matches('\u{feff}').starts_with("# appsnap ") {
+    let stripped = text.trim_start_matches('\u{feff}');
+    if !stripped.starts_with("# appsnap ") {
         return Err(CliError::Other(format!(
             "`{}` is not a valid appsnap snapshot (expected Snapshot JSON or `# appsnap ` text header)",
             path.display()
         )));
     }
+    if let Some(header) = stripped.lines().next()
+        && denylist::is_denied_text(header)
+    {
+        return Err(CliError::Collector(CollectorError::DeniedTarget {
+            target: header.to_string(),
+            reason: "protected by ADR-006 proxy denylist".to_string(),
+        }));
+    }
     Ok(LoadedSnapshot::Text(text))
 }
 
+fn is_safe_snapshot_id(id: &str) -> bool {
+    !id.is_empty()
+        && !id.contains("..")
+        && !id.contains('/')
+        && !id.contains('\\')
+        && !id.contains('\0')
+        && !id.contains(':')
+}
+
 fn resolve_snapshot_path(store: &SnapshotStore, reference: &str) -> Result<PathBuf, CliError> {
-    let direct = PathBuf::from(reference);
-    if direct.exists() {
-        return Ok(direct);
+    if !reference.contains('\0') {
+        let direct = PathBuf::from(reference);
+        if fs::symlink_metadata(&direct).is_ok() {
+            return Ok(direct);
+        }
     }
 
-    // Reject path traversal when interpreting as a snapshot ID inside the store.
-    if reference.contains('/') || reference.contains('\\') || reference.contains("..") {
+    // Reject path traversal, NULs, drive prefixes, and NTFS ADS when interpreting
+    // as a bare snapshot ID inside the store.
+    if !is_safe_snapshot_id(reference) {
         return Err(CliError::Other(format!(
             "snapshot file `{reference}` does not exist"
         )));
@@ -690,10 +741,16 @@ fn write_output_file_atomic(dest: &Path, bytes: &[u8]) -> Result<(), CliError> {
         .and_then(|n| n.to_str())
         .ok_or_else(|| CliError::Usage(format!("invalid output path `{}`", dest.display())))?;
     let seq = OUT_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".tmp-appsnap-{}-{seq}-{file_name}", std::process::id()));
+    let tmp_path = parent.join(format!(
+        ".tmp-appsnap-{}-{seq}-{file_name}",
+        std::process::id()
+    ));
 
     let write_res = (|| -> io::Result<()> {
-        let mut f = File::create(&tmp_path)?;
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
         f.write_all(bytes)?;
         f.sync_all()?;
         Ok(())
@@ -718,4 +775,114 @@ fn write_output_file_atomic(dest: &Path, bytes: &[u8]) -> Result<(), CliError> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use appsnap_core::TargetKind;
+    use tempfile::TempDir;
+
+    #[test]
+    fn format_targets_text_handles_empty_hint_and_dedups_pid() {
+        let empty = format_targets_text(&[]);
+        assert!(empty.contains("no targets found"));
+        assert!(empty.contains("--pid"));
+        assert!(empty.contains("--cdp"));
+        assert!(empty.contains("--log"));
+        assert!(empty.contains("--storage-dir"));
+
+        let targets = vec![
+            TargetDescriptor {
+                id: "native:pid-72000-hwnd-0x2b15ca".into(),
+                kind: TargetKind::Native,
+                title: "Legacy Detail".into(),
+                detail: "powershell.exe (pid 72000)".into(),
+                pid: Some(72000),
+                cdp_endpoint: None,
+            },
+            TargetDescriptor {
+                id: "native:pid-888-hwnd-0x10".into(),
+                kind: TargetKind::Native,
+                title: "Clean Detail".into(),
+                detail: "notepad.exe".into(),
+                pid: Some(888),
+                cdp_endpoint: None,
+            },
+        ];
+        let formatted = format_targets_text(&targets);
+        assert!(formatted.contains("powershell.exe (pid 72000)"));
+        assert!(!formatted.contains("(pid=72000)"));
+        assert!(formatted.contains("notepad.exe (pid=888)"));
+    }
+
+    #[test]
+    fn snapshot_ref_validation_blocks_unsafe_ids_non_appsnap_text_and_oversized_files() {
+        let dir = TempDir::new().unwrap();
+        let store = SnapshotStore::new(dir.path().to_path_buf());
+
+        assert!(!is_safe_snapshot_id(""));
+        assert!(!is_safe_snapshot_id("snap:ads"));
+        assert!(!is_safe_snapshot_id("snap\0bad"));
+        assert!(!is_safe_snapshot_id("../escape"));
+
+        let err_colon = load_snapshot_ref(&store, "snap:ads").unwrap_err();
+        assert!(err_colon.to_string().contains("does not exist"));
+
+        let err_nul = load_snapshot_ref(&store, "snap\0bad").unwrap_err();
+        assert!(err_nul.to_string().contains("NUL"));
+
+        let secret = dir.path().join("plain.txt");
+        fs::write(&secret, "not an appsnap snapshot\nSECRET\n").unwrap();
+        let err_plain = load_snapshot_ref(&store, secret.to_str().unwrap()).unwrap_err();
+        assert!(
+            err_plain
+                .to_string()
+                .contains("not a valid appsnap snapshot")
+        );
+
+        let denied_hdr = dir.path().join("denied.appsnap.txt");
+        fs::write(
+            &denied_hdr,
+            "# appsnap v1 | 2026-11-28T03:00:00Z | target: \"sing-box.exe\" | kind: native\n",
+        )
+        .unwrap();
+        let err_denied = load_snapshot_ref(&store, denied_hdr.to_str().unwrap()).unwrap_err();
+        assert!(err_denied.to_string().contains("ADR-006"));
+
+        let oversized = dir.path().join("huge.appsnap.txt");
+        let f = File::create(&oversized).unwrap();
+        f.set_len((MAX_FRAME_BYTES as u64) + 1).unwrap();
+        let err_size = load_snapshot_ref(&store, oversized.to_str().unwrap()).unwrap_err();
+        assert!(
+            err_size
+                .to_string()
+                .contains("exceeds maximum readable size")
+        );
+
+        let valid = dir.path().join("valid.appsnap.txt");
+        fs::write(
+            &valid,
+            "# appsnap v1 | 2026-11-28T03:00:00Z | target: \"App\" | kind: native\n",
+        )
+        .unwrap();
+        #[cfg(windows)]
+        {
+            let link = dir.path().join("link.appsnap.txt");
+            if std::os::windows::fs::symlink_file(&valid, &link).is_ok() {
+                let err_link = load_snapshot_ref(&store, link.to_str().unwrap()).unwrap_err();
+                assert!(err_link.to_string().contains("not a regular file"));
+            }
+        }
+    }
+
+    #[test]
+    fn write_output_file_atomic_creates_and_replaces_cleanly() {
+        let dir = TempDir::new().unwrap();
+        let out = dir.path().join("nested").join("out.appsnap.txt");
+        write_output_file_atomic(&out, b"first").unwrap();
+        assert_eq!(fs::read(&out).unwrap(), b"first");
+        write_output_file_atomic(&out, b"second").unwrap();
+        assert_eq!(fs::read(&out).unwrap(), b"second");
+    }
 }

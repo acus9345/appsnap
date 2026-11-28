@@ -137,7 +137,10 @@ fn cli_see_capture_diff_history_gc_lifecycle() {
         .output()
         .expect("run see --diff unchanged");
     assert!(diff_same.status.success());
-    assert_eq!(String::from_utf8_lossy(&diff_same.stdout).trim(), "unchanged");
+    assert_eq!(
+        String::from_utf8_lossy(&diff_same.stdout).trim(),
+        "unchanged"
+    );
 
     // 5. Mutate log file -> `see --diff` reports `+` delta and persists new latest.
     let mut f = fs::OpenOptions::new()
@@ -179,7 +182,10 @@ fn cli_see_capture_diff_history_gc_lifecycle() {
         .output()
         .expect("run see --diff after");
     assert!(diff_after.status.success());
-    assert_eq!(String::from_utf8_lossy(&diff_after.stdout).trim(), "unchanged");
+    assert_eq!(
+        String::from_utf8_lossy(&diff_after.stdout).trim(),
+        "unchanged"
+    );
 
     // 7. `history --json` lists the two saved snapshots newest-first.
     let hist_out = appsnap_cmd(&store)
@@ -209,7 +215,51 @@ fn cli_see_capture_diff_history_gc_lifecycle() {
         .output()
         .expect("run text diff");
     assert!(txt_same.status.success());
-    assert_eq!(String::from_utf8_lossy(&txt_same.stdout).trim(), "unchanged");
+    assert_eq!(
+        String::from_utf8_lossy(&txt_same.stdout).trim(),
+        "unchanged"
+    );
+
+    // 8b. `diff` rejects non-appsnap plain-text files and `:` snapshot IDs.
+    let bogus_txt = tmp.path().join("notes.txt");
+    fs::write(&bogus_txt, "not an appsnap snapshot\nTOPSECRET\n").expect("write bogus txt");
+    let bad_diff = appsnap_cmd(&store)
+        .args(["diff", bogus_txt.to_str().unwrap(), &first_txt])
+        .output()
+        .expect("run diff on non-appsnap txt");
+    assert!(
+        !bad_diff.status.success(),
+        "expected non-appsnap txt refusal"
+    );
+    let bad_diff_err = String::from_utf8_lossy(&bad_diff.stderr);
+    assert!(
+        bad_diff_err.contains("not a valid appsnap snapshot"),
+        "stderr: {bad_diff_err}"
+    );
+    assert!(!bad_diff_err.contains("TOPSECRET"));
+
+    let bad_ads = appsnap_cmd(&store)
+        .args(["diff", "snap:stream", &first_txt])
+        .output()
+        .expect("run diff with colon id");
+    assert!(!bad_ads.status.success(), "expected colon id refusal");
+
+    // 8c. `native:pid-<N>-hwnd-0x<hex>` routing resolves cleanly without invalid target id error.
+    let native_id = format!("native:pid-{}-hwnd-0x1234", std::process::id());
+    let native_see = appsnap_cmd(&store)
+        .args(["see", &native_id, "--sections", "network"])
+        .output()
+        .expect("run see with native hwnd id");
+    assert!(
+        native_see.status.success(),
+        "see {native_id} failed: {}",
+        String::from_utf8_lossy(&native_see.stderr)
+    );
+    let native_stdout = String::from_utf8_lossy(&native_see.stdout);
+    assert!(
+        native_stdout.starts_with("# appsnap v1 |"),
+        "stdout:\n{native_stdout}"
+    );
 
     // 9. `gc --days 0 --max-mb 0 --json` evicts all snapshots cleanly.
     let gc_out = appsnap_cmd(&store)
@@ -273,14 +323,23 @@ fn cli_mock_loopback_cdp_capture_targets_and_redaction() {
     assert!(text.contains("[ui]"), "text:\n{text}");
     assert!(text.contains("Export CSV"), "text:\n{text}");
     assert!(text.contains("[logs]"), "text:\n{text}");
-    assert!(text.contains("HTTP 502 from /api/orders/99"), "text:\n{text}");
+    assert!(
+        text.contains("HTTP 502 from /api/orders/99"),
+        "text:\n{text}"
+    );
     assert!(text.contains("[network]"), "text:\n{text}");
     assert!(text.contains("FAIL 502"), "text:\n{text}");
     assert!(text.contains("[storage]"), "text:\n{text}");
-    assert!(text.contains("auth_token = <REDACTED:jwt>"), "text:\n{text}");
+    assert!(
+        text.contains("auth_token = <REDACTED:jwt>"),
+        "text:\n{text}"
+    );
     assert!(text.contains("session_id = <REDACTED>"), "text:\n{text}");
     assert!(!text.contains(FAKE_JWT), "raw JWT leaked:\n{text}");
-    assert!(!text.contains(FAKE_COOKIE_VAL), "raw cookie leaked:\n{text}");
+    assert!(
+        !text.contains(FAKE_COOKIE_VAL),
+        "raw cookie leaked:\n{text}"
+    );
 
     // 3. `cdp:http://127.0.0.1:<port>` routing + `--section ui,storage`.
     let routed = appsnap_cmd(&store)
@@ -319,15 +378,7 @@ fn cli_mock_loopback_cdp_capture_targets_and_redaction() {
     //    (verifies CDP UI/logs/requests/storage + Native PID/memory/listening socket).
     let my_pid = std::process::id().to_string();
     let hybrid_out = appsnap_cmd(&store)
-        .args([
-            "see",
-            "--cdp",
-            &port_str,
-            "--pid",
-            &my_pid,
-            "--watch",
-            "40",
-        ])
+        .args(["see", "--cdp", &port_str, "--pid", &my_pid, "--watch", "40"])
         .output()
         .expect("run hybrid see");
     assert!(
@@ -370,9 +421,7 @@ fn cli_run_captures_child_logs_and_redacts() {
     let store = tmp.path().join("store");
 
     // 1. Capture on child exit with stdout + stderr tee and secret redaction.
-    let script = format!(
-        "echo app booted successfully & echo ERROR auth_token={FAKE_JWT} 1>&2"
-    );
+    let script = format!("echo app booted successfully & echo ERROR auth_token={FAKE_JWT} 1>&2");
     let out = appsnap_cmd(&store)
         .args(["run", "--", "cmd", "/C", &script])
         .output()
@@ -418,7 +467,10 @@ fn cli_run_captures_child_logs_and_redacts() {
     assert!(out_file.exists(), "expected --out file to be written");
     let saved_text = fs::read_to_string(&out_file).expect("read out_file");
     assert!(saved_text.starts_with("# appsnap v1 |"));
-    assert!(saved_text.contains("live-before-wait"), "saved:\n{saved_text}");
+    assert!(
+        saved_text.contains("live-before-wait"),
+        "saved:\n{saved_text}"
+    );
 }
 
 #[test]
@@ -519,10 +571,7 @@ fn cli_mcp_stdio_roundtrip() {
         json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
     );
     let tools = list["result"]["tools"].as_array().expect("tools array");
-    let tool_names: Vec<&str> = tools
-        .iter()
-        .filter_map(|t| t["name"].as_str())
-        .collect();
+    let tool_names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
     assert_eq!(
         tool_names,
         vec![

@@ -3,8 +3,7 @@
 use std::path::PathBuf;
 
 use appsnap_core::{
-    CaptureOptions, DEFAULT_BUDGET_CHARS, DEFAULT_GC_MAX_AGE_DAYS, DEFAULT_TIMEOUT_MS,
-    SectionMask,
+    CaptureOptions, DEFAULT_BUDGET_CHARS, DEFAULT_GC_MAX_AGE_DAYS, DEFAULT_TIMEOUT_MS, SectionMask,
 };
 use appsnap_mcp::CaptureRequest;
 use clap::{Args, Parser, Subcommand};
@@ -18,7 +17,12 @@ pub const DEFAULT_GC_MAX_MB: u64 = 200;
 #[command(name = "appsnap", version, about, propagate_version = true)]
 pub struct Cli {
     /// Override the snapshot store directory (defaults to `~/.appsnap`).
-    #[arg(long = "store", env = "APPSNAP_HOME", global = true, value_name = "DIR")]
+    #[arg(
+        long = "store",
+        env = "APPSNAP_HOME",
+        global = true,
+        value_name = "DIR"
+    )]
     pub store_dir: Option<PathBuf>,
 
     #[command(subcommand)]
