@@ -1,0 +1,616 @@
+//! Shared hybrid target router (`cdp`, `native`, `cdp+native`, and log/storage-only)
+//! implementing [`appsnap_mcp::McpBackend`] for both the CLI and MCP server.
+
+use std::collections::HashSet;
+use std::path::Path;
+
+use appsnap_cdp::{
+    CdpCollector, CdpEndpoint, DEFAULT_CDP_PORTS, DEFAULT_PROBE_TIMEOUT_MS, discover_cdp_targets,
+};
+use appsnap_core::{
+    CaptureOptions, Collector, CollectorError, Snapshot, TargetDescriptor, TargetKind, TargetMeta,
+    denylist, filter_targets, run_collectors,
+};
+use appsnap_mcp::{CaptureRequest, McpBackend};
+use appsnap_native::{
+    ChildLogBuffer, NativeCollector, ResolvedNativeTarget, discover_native_targets,
+    resolve_target_pid, resolve_target_str,
+};
+
+/// Parameters for capturing a [`appsnap_native::ManagedChild`] spawned by `appsnap run`.
+pub struct ManagedChildCapture<'a> {
+    pub program: &'a str,
+    pub child_pid: u32,
+    pub alive: bool,
+    pub exit_code: Option<i32>,
+    pub cdp_endpoint: Option<&'a str>,
+    pub allow_remote_cdp: bool,
+    pub child_logs: ChildLogBuffer,
+    pub options: &'a CaptureOptions,
+}
+
+/// Production `appsnap` backend wiring `appsnap-cdp` and `appsnap-native`
+/// behind a unified ADR-006/redaction-enforcing hybrid target router.
+#[derive(Debug, Clone)]
+pub struct AppSnapBackend {
+    probe_timeout_ms: u64,
+}
+
+impl Default for AppSnapBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AppSnapBackend {
+    /// Creates a new backend with default local CDP discovery probe timeout.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            probe_timeout_ms: DEFAULT_PROBE_TIMEOUT_MS,
+        }
+    }
+
+    /// Overrides the per-port CDP discovery probe timeout in milliseconds.
+    #[must_use]
+    pub fn with_probe_timeout_ms(mut self, timeout_ms: u64) -> Self {
+        self.probe_timeout_ms = timeout_ms.max(1);
+        self
+    }
+
+    /// Lists discoverable CDP and native targets with ADR-006 filtering.
+    pub fn discover_targets(&self, cdp_ports: &[u16]) -> Result<Vec<TargetDescriptor>, CollectorError> {
+        let native_targets = match discover_native_targets() {
+            Ok(targets) => targets,
+            Err(err @ CollectorError::DeniedTarget { .. }) => return Err(err),
+            Err(_) => Vec::new(),
+        };
+
+        let mut ports_to_probe: Vec<u16> = if cdp_ports.is_empty() {
+            DEFAULT_CDP_PORTS.to_vec()
+        } else {
+            cdp_ports.to_vec()
+        };
+
+        // Include any loopback CDP ports discovered from running hybrid native processes.
+        for nt in &native_targets {
+            if let Some(ep) = nt.cdp_endpoint.as_deref()
+                && let Ok(parsed) = CdpEndpoint::parse(ep)
+                && !ports_to_probe.contains(&parsed.port)
+            {
+                ports_to_probe.push(parsed.port);
+            }
+        }
+
+        let cdp_targets = discover_cdp_targets(&ports_to_probe, self.probe_timeout_ms);
+
+        let mut combined = Vec::with_capacity(cdp_targets.len() + native_targets.len());
+        let mut seen_ids = HashSet::new();
+        for desc in cdp_targets.into_iter().chain(native_targets) {
+            if seen_ids.insert(desc.id.clone()) {
+                combined.push(desc);
+            }
+        }
+
+        Ok(filter_targets(combined))
+    }
+
+    /// Captures a [`Snapshot`] for a `appsnap run` child process (live or exited),
+    /// routing through `appsnap_core::run_collectors` for uniform ADR-006 checks,
+    /// caps, and default-on redaction.
+    pub fn capture_managed_child(
+        &self,
+        params: ManagedChildCapture<'_>,
+    ) -> Result<Snapshot, CollectorError> {
+        let ManagedChildCapture {
+            program,
+            child_pid,
+            alive,
+            exit_code,
+            cdp_endpoint,
+            allow_remote_cdp,
+            child_logs,
+            options,
+        } = params;
+
+        check_pre_capture_denylist(Some(program), cdp_endpoint, options)?;
+
+        let label = display_program_label(program);
+        let resolved_live = if alive {
+            match resolve_target_pid(child_pid) {
+                Ok(r) => Some(r),
+                Err(err @ CollectorError::DeniedTarget { .. }) => return Err(err),
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+
+        let effective_cdp = cdp_endpoint
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                resolved_live
+                    .as_ref()
+                    .and_then(|r| r.cdp_endpoint.clone())
+            });
+
+        let mut meta = if let Some(ref resolved) = resolved_live {
+            let mut m = resolved.to_target_meta();
+            if effective_cdp.is_some() {
+                m.kind = TargetKind::Hybrid;
+                // Let CdpCollector populate page title/viewport first when available.
+                m.title = None;
+                m.viewport = None;
+            }
+            m
+        } else {
+            TargetMeta {
+                label: label.clone(),
+                kind: if effective_cdp.is_some() {
+                    TargetKind::Hybrid
+                } else {
+                    TargetKind::Native
+                },
+                pid: Some(child_pid),
+                exe: Some(program.to_string()),
+                ..TargetMeta::default()
+            }
+        };
+
+        if let Some(code) = exit_code {
+            meta.extra.insert("exit_code".to_string(), code.to_string());
+        } else if alive {
+            meta.extra
+                .insert("state".to_string(), "running_at_capture".to_string());
+        }
+
+        let mut snapshot = Snapshot::now(meta);
+
+        let native_collector = if let Some(resolved) = resolved_live {
+            NativeCollector::from_resolved(resolved)
+                .with_child_logs(child_logs)
+                .skip_uia(effective_cdp.is_some())
+        } else {
+            NativeCollector::for_logs_and_storage(label).with_child_logs(child_logs)
+        };
+
+        if let Some(ep) = effective_cdp {
+            let cdp_collector = CdpCollector::new(ep).with_allow_remote(allow_remote_cdp);
+            let collectors: [&dyn Collector; 2] = [&cdp_collector, &native_collector];
+            run_collectors(&collectors, options, &mut snapshot)?;
+        } else {
+            let collectors: [&dyn Collector; 1] = [&native_collector];
+            run_collectors(&collectors, options, &mut snapshot)?;
+        }
+
+        Ok(snapshot)
+    }
+}
+
+impl McpBackend for AppSnapBackend {
+    fn list_targets(&self, cdp_ports: &[u16]) -> Result<Vec<TargetDescriptor>, CollectorError> {
+        self.discover_targets(cdp_ports)
+    }
+
+    fn capture_snapshot(&self, request: &CaptureRequest) -> Result<Snapshot, CollectorError> {
+        let target_str = request
+            .target
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let cdp_arg = request
+            .cdp_endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        check_pre_capture_denylist(target_str, cdp_arg, &request.options)?;
+
+        let has_local_files =
+            !request.options.log_paths.is_empty() || !request.options.storage_dirs.is_empty();
+
+        // 1. Explicit `--cdp <endpoint>` (optionally paired with `--pid` for hybrid,
+        //    a target query string, or local `--log`/`--storage-dir`).
+        if let Some(ep) = cdp_arg {
+            if let Some(pid) = request.pid {
+                let resolved = resolve_target_pid(pid)?;
+                let query = target_str.map(strip_cdp_prefix);
+                return run_hybrid_capture(
+                    ep,
+                    query,
+                    request.allow_remote_cdp,
+                    resolved,
+                    &request.options,
+                );
+            }
+
+            let query = target_str.map(strip_cdp_prefix).filter(|q| !q.is_empty());
+            let mut cdp = CdpCollector::new(ep).with_allow_remote(request.allow_remote_cdp);
+            if let Some(q) = query {
+                cdp = cdp.with_target_query(q);
+            }
+
+            let mut snapshot = Snapshot::now(TargetMeta {
+                kind: TargetKind::Cdp,
+                ..TargetMeta::default()
+            });
+
+            if has_local_files {
+                let fallback_label = query
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| derive_local_label(&request.options));
+                let native = NativeCollector::for_logs_and_storage(fallback_label);
+                let collectors: [&dyn Collector; 2] = [&cdp, &native];
+                run_collectors(&collectors, &request.options, &mut snapshot)?;
+            } else {
+                let collectors: [&dyn Collector; 1] = [&cdp];
+                run_collectors(&collectors, &request.options, &mut snapshot)?;
+            }
+            return Ok(snapshot);
+        }
+
+        // 2. Explicit `--pid <pid>` (auto-upgrades to `cdp+native` when `--remote-debugging-port` is present).
+        if let Some(pid) = request.pid {
+            let resolved = resolve_target_pid(pid)?;
+            return capture_resolved_native(resolved, request.allow_remote_cdp, &request.options);
+        }
+
+        // 3. Positional `target` selector.
+        if let Some(raw_target) = target_str {
+            // 3a. Direct URL (`http://`, `ws://`, `https://`, `wss://`) -> CDP.
+            if is_direct_cdp_url(raw_target) {
+                return run_cdp_only_capture(
+                    raw_target,
+                    None,
+                    request.allow_remote_cdp,
+                    has_local_files,
+                    &request.options,
+                );
+            }
+
+            // 3b. Explicit `cdp:<rest>` selector.
+            if let Some(rest) = strip_prefix_ignore_ascii_case(raw_target, "cdp:") {
+                let rest = rest.trim();
+                if rest.is_empty() {
+                    return Err(CollectorError::TargetNotFound(
+                        "empty `cdp:` selector; pass `cdp:<port>`, `cdp:<url>`, or `cdp:<query>`"
+                            .to_string(),
+                    ));
+                }
+                if looks_like_cdp_endpoint(rest) {
+                    return run_cdp_only_capture(
+                        rest,
+                        None,
+                        request.allow_remote_cdp,
+                        has_local_files,
+                        &request.options,
+                    );
+                }
+                let matched = self.find_discovered_cdp_target(rest)?;
+                let ep = matched.cdp_endpoint.ok_or_else(|| {
+                    CollectorError::TargetNotFound(format!(
+                        "discovered CDP target `{}` has no debugger endpoint",
+                        matched.id
+                    ))
+                })?;
+                return run_cdp_only_capture(
+                    &ep,
+                    None,
+                    request.allow_remote_cdp,
+                    has_local_files,
+                    &request.options,
+                );
+            }
+
+            // 3c. Explicit `native:pid-<N>` descriptor ID printed by `appsnap targets`.
+            if let Some(pid_str) = strip_prefix_ignore_ascii_case(raw_target, "native:pid-") {
+                let pid: u32 = pid_str.trim().parse().map_err(|_| {
+                    CollectorError::TargetNotFound(format!(
+                        "invalid native target id `{raw_target}`"
+                    ))
+                })?;
+                let resolved = resolve_target_pid(pid)?;
+                return capture_resolved_native(
+                    resolved,
+                    request.allow_remote_cdp,
+                    &request.options,
+                );
+            }
+
+            // 3d. Native resolution (PID / window title substring / exe name), with
+            //     automatic `cdp+native` hybrid upgrade when `--remote-debugging-port` is present.
+            match resolve_target_str(raw_target) {
+                Ok(resolved) => {
+                    return capture_resolved_native(
+                        resolved,
+                        request.allow_remote_cdp,
+                        &request.options,
+                    );
+                }
+                Err(err @ CollectorError::DeniedTarget { .. }) => return Err(err),
+                Err(CollectorError::TargetNotFound(native_msg)) => {
+                    // Fallback: check if a locally running CDP target matches the query.
+                    if let Ok(matched) = self.find_discovered_cdp_target(raw_target)
+                        && let Some(ep) = matched.cdp_endpoint
+                    {
+                        return run_cdp_only_capture(
+                            &ep,
+                            None,
+                            request.allow_remote_cdp,
+                            has_local_files,
+                            &request.options,
+                        );
+                    }
+                    return Err(CollectorError::TargetNotFound(native_msg));
+                }
+                Err(other) => return Err(other),
+            }
+        }
+
+        // 4. Log/storage-only capture when `--log` or `--storage-dir` is passed without a live target.
+        if has_local_files {
+            let label = derive_local_label(&request.options);
+            let native = NativeCollector::for_logs_and_storage(label.clone());
+            let mut snapshot = Snapshot::now(TargetMeta {
+                label,
+                kind: TargetKind::Native,
+                ..TargetMeta::default()
+            });
+            let collectors: [&dyn Collector; 1] = [&native];
+            run_collectors(&collectors, &request.options, &mut snapshot)?;
+            return Ok(snapshot);
+        }
+
+        Err(CollectorError::TargetNotFound(
+            "no target specified; pass a target name/ID, --cdp <endpoint>, --pid <pid>, --log <path>, or --storage-dir <path>".to_string(),
+        ))
+    }
+}
+
+impl AppSnapBackend {
+    fn find_discovered_cdp_target(&self, query: &str) -> Result<TargetDescriptor, CollectorError> {
+        let q = query.trim().to_ascii_lowercase();
+        let mut ports = DEFAULT_CDP_PORTS.to_vec();
+        if let Ok(native) = discover_native_targets() {
+            for nt in native {
+                if let Some(ep) = nt.cdp_endpoint.as_deref()
+                    && let Ok(parsed) = CdpEndpoint::parse(ep)
+                    && !ports.contains(&parsed.port)
+                {
+                    ports.push(parsed.port);
+                }
+            }
+        }
+        let targets = discover_cdp_targets(&ports, self.probe_timeout_ms);
+        targets
+            .into_iter()
+            .find(|t| {
+                let id_tail = t.id.strip_prefix("cdp:").unwrap_or(&t.id);
+                t.id.to_ascii_lowercase() == format!("cdp:{q}")
+                    || id_tail.to_ascii_lowercase().contains(&q)
+                    || t.title.to_ascii_lowercase().contains(&q)
+                    || t.detail.to_ascii_lowercase().contains(&q)
+            })
+            .ok_or_else(|| {
+                CollectorError::TargetNotFound(format!(
+                    "no running CDP target matching `{query}` on default/detected local CDP ports"
+                ))
+            })
+    }
+}
+
+fn capture_resolved_native(
+    resolved: ResolvedNativeTarget,
+    allow_remote_cdp: bool,
+    options: &CaptureOptions,
+) -> Result<Snapshot, CollectorError> {
+    if let Some(ep) = resolved.cdp_endpoint.clone() {
+        return run_hybrid_capture(&ep, None, allow_remote_cdp, resolved, options);
+    }
+
+    let meta = resolved.to_target_meta();
+    denylist::check_target_meta(&meta)?;
+    let mut snapshot = Snapshot::now(meta);
+    let native = NativeCollector::from_resolved(resolved);
+    let collectors: [&dyn Collector; 1] = [&native];
+    run_collectors(&collectors, options, &mut snapshot)?;
+    Ok(snapshot)
+}
+
+fn run_hybrid_capture(
+    cdp_endpoint: &str,
+    target_query: Option<&str>,
+    allow_remote_cdp: bool,
+    resolved: ResolvedNativeTarget,
+    options: &CaptureOptions,
+) -> Result<Snapshot, CollectorError> {
+    let resolved_meta = resolved.to_target_meta();
+    denylist::check_target_meta(&resolved_meta)?;
+
+    // Leave label/title/viewport unset initially so `CdpCollector` supplies the
+    // richer web page metadata first, while `NativeCollector` fills pid/exe/mem
+    // and acts as fallback if CDP metadata is absent.
+    let initial_meta = TargetMeta {
+        label: String::new(),
+        kind: TargetKind::Hybrid,
+        pid: resolved_meta.pid,
+        exe: resolved_meta.exe,
+        memory_bytes: resolved_meta.memory_bytes,
+        extra: resolved_meta.extra,
+        ..TargetMeta::default()
+    };
+
+    let mut cdp = CdpCollector::new(cdp_endpoint).with_allow_remote(allow_remote_cdp);
+    if let Some(q) = target_query.filter(|s| !s.trim().is_empty()) {
+        cdp = cdp.with_target_query(q);
+    }
+    let native = NativeCollector::from_resolved(resolved).skip_uia(true);
+
+    let mut snapshot = Snapshot::now(initial_meta);
+    let collectors: [&dyn Collector; 2] = [&cdp, &native];
+    run_collectors(&collectors, options, &mut snapshot)?;
+    Ok(snapshot)
+}
+
+fn run_cdp_only_capture(
+    endpoint: &str,
+    target_query: Option<&str>,
+    allow_remote_cdp: bool,
+    include_local_files: bool,
+    options: &CaptureOptions,
+) -> Result<Snapshot, CollectorError> {
+    let mut cdp = CdpCollector::new(endpoint).with_allow_remote(allow_remote_cdp);
+    if let Some(q) = target_query.filter(|s| !s.trim().is_empty()) {
+        cdp = cdp.with_target_query(q);
+    }
+
+    let mut snapshot = Snapshot::now(TargetMeta {
+        kind: TargetKind::Cdp,
+        ..TargetMeta::default()
+    });
+
+    if include_local_files {
+        let native = NativeCollector::for_logs_and_storage(derive_local_label(options));
+        let collectors: [&dyn Collector; 2] = [&cdp, &native];
+        run_collectors(&collectors, options, &mut snapshot)?;
+    } else {
+        let collectors: [&dyn Collector; 1] = [&cdp];
+        run_collectors(&collectors, options, &mut snapshot)?;
+    }
+    Ok(snapshot)
+}
+
+fn check_pre_capture_denylist(
+    target: Option<&str>,
+    cdp_endpoint: Option<&str>,
+    options: &CaptureOptions,
+) -> Result<(), CollectorError> {
+    if let Some(t) = target
+        && denylist::is_denied_text(t)
+    {
+        return Err(CollectorError::DeniedTarget {
+            target: t.to_string(),
+            reason: "protected by ADR-006 proxy denylist".to_string(),
+        });
+    }
+    if let Some(ep) = cdp_endpoint
+        && denylist::is_denied_text(ep)
+    {
+        return Err(CollectorError::DeniedTarget {
+            target: ep.to_string(),
+            reason: "protected by ADR-006 proxy denylist".to_string(),
+        });
+    }
+    for path in &options.log_paths {
+        denylist::check_path(path)?;
+    }
+    for dir in &options.storage_dirs {
+        denylist::check_path(dir)?;
+    }
+    Ok(())
+}
+
+fn is_direct_cdp_url(raw: &str) -> bool {
+    strip_prefix_ignore_ascii_case(raw, "http://").is_some()
+        || strip_prefix_ignore_ascii_case(raw, "ws://").is_some()
+        || strip_prefix_ignore_ascii_case(raw, "https://").is_some()
+        || strip_prefix_ignore_ascii_case(raw, "wss://").is_some()
+}
+
+fn looks_like_cdp_endpoint(rest: &str) -> bool {
+    if is_direct_cdp_url(rest) {
+        return true;
+    }
+    if rest.bytes().all(|b| b.is_ascii_digit()) && !rest.is_empty() {
+        return true;
+    }
+    if rest.contains(':') && CdpEndpoint::parse(rest).is_ok() {
+        return true;
+    }
+    false
+}
+
+fn strip_cdp_prefix(raw: &str) -> &str {
+    strip_prefix_ignore_ascii_case(raw, "cdp:")
+        .map(str::trim)
+        .unwrap_or(raw)
+}
+
+fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() < prefix.len() || !s.is_char_boundary(prefix.len()) {
+        return None;
+    }
+    let head = &s[..prefix.len()];
+    if head.eq_ignore_ascii_case(prefix) {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+fn derive_local_label(options: &CaptureOptions) -> String {
+    if let Some(first_log) = options.log_paths.first()
+        && let Some(name) = first_log.file_name().and_then(|n| n.to_str())
+        && !name.trim().is_empty()
+    {
+        return name.to_string();
+    }
+    if let Some(first_dir) = options.storage_dirs.first()
+        && let Some(name) = first_dir.file_name().and_then(|n| n.to_str())
+        && !name.trim().is_empty()
+    {
+        return name.to_string();
+    }
+    "local".to_string()
+}
+
+fn display_program_label(program: &str) -> String {
+    Path::new(program)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(program)
+        .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognizes_direct_and_shorthand_cdp_endpoints() {
+        assert!(is_direct_cdp_url("http://127.0.0.1:9222"));
+        assert!(is_direct_cdp_url("WS://localhost:9222/devtools/page/1"));
+        assert!(!is_direct_cdp_url("Notepad"));
+
+        assert!(looks_like_cdp_endpoint("9222"));
+        assert!(looks_like_cdp_endpoint("127.0.0.1:9222"));
+        assert!(looks_like_cdp_endpoint("[::1]:9222"));
+        assert!(looks_like_cdp_endpoint("http://127.0.0.1:9222"));
+        assert!(!looks_like_cdp_endpoint("PAGE-1"));
+        assert!(!looks_like_cdp_endpoint("Acme Dashboard"));
+    }
+
+    #[test]
+    fn pre_capture_denylist_refuses_adr006_targets_and_paths() {
+        let backend = AppSnapBackend::new();
+        let req = CaptureRequest {
+            target: Some("sing-box.exe".to_string()),
+            ..CaptureRequest::default()
+        };
+        let err = backend.capture_snapshot(&req).unwrap_err();
+        assert!(matches!(err, CollectorError::DeniedTarget { .. }));
+
+        let req_path = CaptureRequest {
+            options: CaptureOptions {
+                log_paths: vec![std::path::PathBuf::from(r"C:\Tools\sing-box\app.log")],
+                ..CaptureOptions::default()
+            },
+            ..CaptureRequest::default()
+        };
+        let err = backend.capture_snapshot(&req_path).unwrap_err();
+        assert!(matches!(err, CollectorError::DeniedTarget { .. }));
+    }
+}

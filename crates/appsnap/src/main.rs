@@ -1,12 +1,16 @@
-//! Appsnap CLI binary (full CLI wiring implemented in S5).
+//! `appsnap` CLI binary entrypoint.
 
-fn main() {
-    println!(
-        "appsnap {} (schema v{}; crates: {}, {}, {})",
-        env!("CARGO_PKG_VERSION"),
-        appsnap_core::SCHEMA_VERSION,
-        appsnap_cdp::CRATE_NAME,
-        appsnap_native::CRATE_NAME,
-        appsnap_mcp::CRATE_NAME,
-    );
+use std::process::ExitCode;
+
+use clap::Parser;
+
+fn main() -> ExitCode {
+    let cli = appsnap::Cli::parse();
+    match appsnap::execute(cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
 }

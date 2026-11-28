@@ -11,6 +11,12 @@ appsnap-cdp.workspace = true
 appsnap-core.workspace = true
 appsnap-mcp.workspace = true
 appsnap-native.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true
