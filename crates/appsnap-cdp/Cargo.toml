@@ -8,6 +8,10 @@ description = "Pure-Rust loopback Chrome DevTools Protocol (CDP) collectors for 
 
 [dependencies]
 appsnap-core.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
 
 [lints]
 workspace = true
