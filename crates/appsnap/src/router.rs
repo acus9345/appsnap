@@ -14,7 +14,7 @@ use appsnap_core::{
 use appsnap_mcp::{CaptureRequest, McpBackend};
 use appsnap_native::{
     ChildLogBuffer, NativeCollector, ResolvedNativeTarget, discover_native_targets,
-    resolve_target_pid, resolve_target_str,
+    list_top_level_windows, resolve_target_pid, resolve_target_str,
 };
 
 /// Parameters for capturing a [`appsnap_native::ManagedChild`] spawned by `appsnap run`.
@@ -59,7 +59,10 @@ impl AppSnapBackend {
     }
 
     /// Lists discoverable CDP and native targets with ADR-006 filtering.
-    pub fn discover_targets(&self, cdp_ports: &[u16]) -> Result<Vec<TargetDescriptor>, CollectorError> {
+    pub fn discover_targets(
+        &self,
+        cdp_ports: &[u16],
+    ) -> Result<Vec<TargetDescriptor>, CollectorError> {
         let native_targets = match discover_native_targets() {
             Ok(targets) => targets,
             Err(err @ CollectorError::DeniedTarget { .. }) => return Err(err),
@@ -130,11 +133,7 @@ impl AppSnapBackend {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
-            .or_else(|| {
-                resolved_live
-                    .as_ref()
-                    .and_then(|r| r.cdp_endpoint.clone())
-            });
+            .or_else(|| resolved_live.as_ref().and_then(|r| r.cdp_endpoint.clone()));
 
         let mut meta = if let Some(ref resolved) = resolved_live {
             let mut m = resolved.to_target_meta();
@@ -304,14 +303,13 @@ impl McpBackend for AppSnapBackend {
                 );
             }
 
-            // 3c. Explicit `native:pid-<N>` descriptor ID printed by `appsnap targets`.
-            if let Some(pid_str) = strip_prefix_ignore_ascii_case(raw_target, "native:pid-") {
-                let pid: u32 = pid_str.trim().parse().map_err(|_| {
-                    CollectorError::TargetNotFound(format!(
-                        "invalid native target id `{raw_target}`"
-                    ))
-                })?;
-                let resolved = resolve_target_pid(pid)?;
+            // 3c. Explicit `native:pid-<N>` or `native:pid-<N>-hwnd-0x<hex>` descriptor ID
+            //     printed by `appsnap targets`.
+            if let Some((pid, preferred_hwnd)) = parse_native_target_id(raw_target)? {
+                let mut resolved = resolve_target_pid(pid)?;
+                if let Some(hwnd) = preferred_hwnd {
+                    apply_preferred_hwnd(&mut resolved, hwnd)?;
+                }
                 return capture_resolved_native(
                     resolved,
                     request.allow_remote_cdp,
@@ -399,6 +397,63 @@ impl AppSnapBackend {
                 ))
             })
     }
+}
+
+fn parse_native_target_id(raw: &str) -> Result<Option<(u32, Option<isize>)>, CollectorError> {
+    let Some(rest) = strip_prefix_ignore_ascii_case(raw.trim(), "native:pid-") else {
+        return Ok(None);
+    };
+    let invalid = || CollectorError::TargetNotFound(format!("invalid native target id `{raw}`"));
+
+    let lower = rest.to_ascii_lowercase();
+    if let Some(hwnd_idx) = lower.find("-hwnd-") {
+        let pid_str = &rest[..hwnd_idx];
+        let hwnd_str = &rest[hwnd_idx + "-hwnd-".len()..];
+        let pid: u32 = pid_str.parse().map_err(|_| invalid())?;
+        if pid == 0 {
+            return Err(invalid());
+        }
+        let hex = strip_prefix_ignore_ascii_case(hwnd_str, "0x").unwrap_or(hwnd_str);
+        if hex.is_empty() {
+            return Err(invalid());
+        }
+        let hwnd_val = usize::from_str_radix(hex, 16).map_err(|_| invalid())?;
+        if hwnd_val == 0 {
+            return Err(invalid());
+        }
+        Ok(Some((pid, Some(hwnd_val as isize))))
+    } else {
+        let pid: u32 = rest.parse().map_err(|_| invalid())?;
+        if pid == 0 {
+            return Err(invalid());
+        }
+        Ok(Some((pid, None)))
+    }
+}
+
+fn apply_preferred_hwnd(
+    resolved: &mut ResolvedNativeTarget,
+    hwnd: isize,
+) -> Result<(), CollectorError> {
+    let Ok(windows) = list_top_level_windows() else {
+        return Ok(());
+    };
+    let child_pids = &resolved.process.child_pids;
+    if let Some(win) = windows
+        .into_iter()
+        .find(|w| w.hwnd == hwnd && (w.pid == resolved.pid || child_pids.contains(&w.pid)))
+    {
+        if denylist::is_denied_text(&win.title) {
+            return Err(CollectorError::DeniedTarget {
+                target: win.title,
+                reason: "protected by ADR-006 proxy denylist".to_string(),
+            });
+        }
+        resolved.hwnd = Some(win.hwnd);
+        resolved.title = Some(win.title);
+        resolved.window_rect = Some(win.rect);
+    }
+    Ok(())
 }
 
 fn capture_resolved_native(
@@ -612,5 +667,37 @@ mod tests {
         };
         let err = backend.capture_snapshot(&req_path).unwrap_err();
         assert!(matches!(err, CollectorError::DeniedTarget { .. }));
+    }
+
+    #[test]
+    fn parses_native_target_ids_with_and_without_hwnd() {
+        assert_eq!(
+            parse_native_target_id("native:pid-1234").unwrap(),
+            Some((1234, None))
+        );
+        assert_eq!(
+            parse_native_target_id("native:pid-72000-hwnd-0x2b15ca").unwrap(),
+            Some((72000, Some(0x2b15ca)))
+        );
+        assert_eq!(
+            parse_native_target_id("NATIVE:PID-42-HWND-0X1A2B").unwrap(),
+            Some((42, Some(0x1a2b)))
+        );
+        assert_eq!(parse_native_target_id("Notepad").unwrap(), None);
+
+        for invalid in [
+            "native:pid-0",
+            "native:pid-abc",
+            "native:pid-12-hwnd-",
+            "native:pid-12-hwnd-0x",
+            "native:pid-12-hwnd-0x0",
+            "native:pid-12-hwnd-0xZZZZ",
+        ] {
+            let err = parse_native_target_id(invalid).unwrap_err();
+            assert!(
+                matches!(err, CollectorError::TargetNotFound(_)),
+                "expected TargetNotFound for `{invalid}`, got {err:?}"
+            );
+        }
     }
 }

@@ -13,16 +13,16 @@ pub mod protocol;
 pub mod server;
 pub mod tools;
 
-pub use appsnap_core::{
-    CaptureOptions, CollectorError, Snapshot, SnapshotStore, TargetDescriptor,
-};
+pub use appsnap_core::{CaptureOptions, CollectorError, Snapshot, SnapshotStore, TargetDescriptor};
 pub use backend::{CaptureRequest, McpBackend};
 pub use protocol::{
     CallToolResult, DEFAULT_MAX_MESSAGE_BYTES, Framing, INTERNAL_ERROR, INVALID_PARAMS,
     INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR, PROTOCOL_VERSION, ReadFrameError, RequestId,
     SUPPORTED_PROTOCOL_VERSIONS, ToolContent, ToolDefinition,
 };
-pub use server::{McpError, McpServer, ServerConfig, serve_io, serve_stdio, serve_stdio_with_config};
+pub use server::{
+    McpError, McpServer, ServerConfig, serve_io, serve_stdio, serve_stdio_with_config,
+};
 pub use tools::tool_definitions;
 
 /// Stable crate name identifier used by the `appsnap` binary.

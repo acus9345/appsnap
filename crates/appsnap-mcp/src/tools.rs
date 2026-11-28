@@ -3,6 +3,7 @@
 
 use std::fmt::Write as _;
 use std::fs;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use appsnap_core::{
@@ -185,7 +186,7 @@ fn capture_tool_schema(include_diff_and_save: bool) -> Value {
             json!({
                 "type": "boolean",
                 "default": false,
-                "description": "Compare against the latest saved snapshot for the same target."
+                "description": "Compare against the latest saved snapshot for the same target (saving baseline/latest)."
             }),
         );
         props.insert(
@@ -306,7 +307,7 @@ fn handle_targets(
 
 fn format_targets_text(targets: &[TargetDescriptor]) -> String {
     if targets.is_empty() {
-        return "(no targets found)".to_string();
+        return "(no targets found; try `appsnap_see` with `pid`, `cdp`, `log_paths`, or `storage_dirs`)".to_string();
     }
     let mut out = String::new();
     for (idx, t) in targets.iter().enumerate() {
@@ -318,7 +319,11 @@ fn format_targets_text(targets: &[TargetDescriptor]) -> String {
             let _ = write!(out, " — {}", t.detail);
         }
         if let Some(pid) = t.pid {
-            let _ = write!(out, " (pid={pid})");
+            let pid_paren = format!("(pid {pid})");
+            let pid_eq = format!("pid={pid}");
+            if !t.detail.contains(&pid_paren) && !t.detail.contains(&pid_eq) {
+                let _ = write!(out, " (pid={pid})");
+            }
         }
         if let Some(ep) = t.cdp_endpoint.as_deref() {
             let _ = write!(out, " (cdp={ep})");
@@ -443,15 +448,19 @@ fn parse_capture_args(
     })
 }
 
-fn execute_capture(
-    request: &CaptureRequest,
-    backend: &dyn McpBackend,
-) -> Result<Snapshot, String> {
+fn execute_capture(request: &CaptureRequest, backend: &dyn McpBackend) -> Result<Snapshot, String> {
     // Pre-capture ADR-006 denylist validation.
     if let Some(target) = request.target.as_deref() {
         if denylist::is_denied_text(target) {
             return Err(format!(
                 "refused to inspect ADR-006 denied target `{target}`: protected by ADR-006 proxy denylist"
+            ));
+        }
+    }
+    if let Some(ep) = request.cdp_endpoint.as_deref() {
+        if denylist::is_denied_text(ep) {
+            return Err(format!(
+                "refused to inspect ADR-006 denied target `{ep}`: protected by ADR-006 proxy denylist"
             ));
         }
     }
@@ -495,12 +504,13 @@ fn handle_see(
         ..RenderOptions::default()
     };
 
-    let output = if parsed.diff {
+    let (output, should_save_for_diff) = if parsed.diff {
         let target_key = snapshot.target.target_key();
         match store.latest_for_target(&target_key) {
             Ok(Some((_entry, prev))) => {
                 let diff = diff_snapshots(&prev, &snapshot, parsed.request.options.sections);
-                if parsed.json {
+                let changed = !diff.is_unchanged();
+                let rendered = if parsed.json {
                     match serde_json::to_string_pretty(&diff) {
                         Ok(s) => s,
                         Err(err) => {
@@ -511,10 +521,11 @@ fn handle_see(
                     }
                 } else {
                     render_diff(&diff, parsed.request.options.budget_chars)
-                }
+                };
+                (rendered, changed)
             }
             Ok(None) => {
-                if parsed.json {
+                let rendered = if parsed.json {
                     match render_json(&snapshot, true) {
                         Ok(s) => s,
                         Err(err) => {
@@ -524,11 +535,12 @@ fn handle_see(
                         }
                     }
                 } else {
-                    let rendered = render_text(&snapshot, &render_opts);
+                    let body = render_text(&snapshot, &render_opts);
                     format!(
-                        "# diff: no previous snapshot for \"{target_key}\"; showing current snapshot\n{rendered}"
+                        "# diff: no previous snapshot for \"{target_key}\"; saved baseline\n{body}"
                     )
-                }
+                };
+                (rendered, true)
             }
             Err(err) => {
                 return Ok(CallToolResult::error(format!(
@@ -537,19 +549,20 @@ fn handle_see(
             }
         }
     } else if parsed.json {
-        match render_json(&snapshot, true) {
+        let rendered = match render_json(&snapshot, true) {
             Ok(s) => s,
             Err(err) => {
                 return Ok(CallToolResult::error(format!(
                     "failed to serialize snapshot: {err}"
                 )));
             }
-        }
+        };
+        (rendered, false)
     } else {
-        render_text(&snapshot, &render_opts)
+        (render_text(&snapshot, &render_opts), false)
     };
 
-    if parsed.save {
+    if parsed.save || should_save_for_diff {
         let rendered_txt = render_text(&snapshot, &render_opts);
         if let Err(err) = store.save(&snapshot, &rendered_txt) {
             return Ok(CallToolResult::error(format!(
@@ -727,14 +740,20 @@ fn load_snapshot_ref(store: &SnapshotStore, reference: &str) -> Result<LoadedSna
     if trimmed.is_empty() {
         return Err("snapshot reference must not be empty".to_string());
     }
+    if trimmed.contains('\0') {
+        return Err("snapshot reference must not contain NUL bytes".to_string());
+    }
 
     let path = resolve_snapshot_path(store, trimmed)?;
     denylist::check_path(&path).map_err(|e| e.to_string())?;
 
-    let meta = fs::metadata(&path)
+    let meta = fs::symlink_metadata(&path)
         .map_err(|e| format!("failed to read snapshot `{}`: {e}", path.display()))?;
-    if !meta.is_file() {
-        return Err(format!("snapshot `{}` is not a regular file", path.display()));
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(format!(
+            "snapshot `{}` is not a regular file",
+            path.display()
+        ));
     }
     if meta.len() > MAX_FRAME_BYTES as u64 {
         return Err(format!(
@@ -744,8 +763,19 @@ fn load_snapshot_ref(store: &SnapshotStore, reference: &str) -> Result<LoadedSna
         ));
     }
 
-    let bytes = fs::read(&path)
+    let file = fs::File::open(&path)
         .map_err(|e| format!("failed to read snapshot `{}`: {e}", path.display()))?;
+    let mut bytes = Vec::new();
+    file.take((MAX_FRAME_BYTES as u64) + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("failed to read snapshot `{}`: {e}", path.display()))?;
+    if bytes.len() > MAX_FRAME_BYTES {
+        return Err(format!(
+            "snapshot `{}` exceeds maximum readable size of {} bytes",
+            path.display(),
+            MAX_FRAME_BYTES
+        ));
+    }
 
     let is_json_ext = path
         .extension()
@@ -769,9 +799,18 @@ fn load_snapshot_ref(store: &SnapshotStore, reference: &str) -> Result<LoadedSna
         .map_err(|e| format!("snapshot `{}` is not valid UTF-8: {e}", path.display()))?;
     // Prevent arbitrary file exfiltration: plain-text diffs only accept genuine
     // appsnap text snapshots (`# appsnap ...` header).
-    if !text.trim_start_matches('\u{feff}').starts_with("# appsnap ") {
+    let stripped = text.trim_start_matches('\u{feff}');
+    if !stripped.starts_with("# appsnap ") {
         return Err(format!(
             "`{}` is not a valid appsnap snapshot (expected Snapshot JSON or `# appsnap ` text header)",
+            path.display()
+        ));
+    }
+    if let Some(header) = stripped.lines().next()
+        && denylist::is_denied_text(header)
+    {
+        return Err(format!(
+            "refused to read ADR-006 denied snapshot `{}`: protected by ADR-006 proxy denylist",
             path.display()
         ));
     }
@@ -779,9 +818,11 @@ fn load_snapshot_ref(store: &SnapshotStore, reference: &str) -> Result<LoadedSna
 }
 
 fn resolve_snapshot_path(store: &SnapshotStore, reference: &str) -> Result<PathBuf, String> {
-    let direct = Path::new(reference);
-    if direct.exists() {
-        return Ok(direct.to_path_buf());
+    if !reference.contains('\0') {
+        let direct = Path::new(reference);
+        if fs::symlink_metadata(direct).is_ok() {
+            return Ok(direct.to_path_buf());
+        }
     }
 
     // If the reference looks like a bare snapshot ID (no path separators / traversal),
@@ -803,7 +844,7 @@ fn resolve_snapshot_path(store: &SnapshotStore, reference: &str) -> Result<PathB
     }
 
     // Return the original path so the caller reports a clear not-found error.
-    Ok(direct.to_path_buf())
+    Ok(PathBuf::from(reference))
 }
 
 fn is_safe_snapshot_id(id: &str) -> bool {
@@ -889,10 +930,9 @@ fn parse_opt_bool(
 fn parse_opt_u64(args: &Map<String, Value>, key: &str) -> Result<Option<u64>, InvalidParamsError> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(n)) => n
-            .as_u64()
-            .map(Some)
-            .ok_or_else(|| InvalidParamsError::new(format!("argument `{key}` must be a non-negative integer"))),
+        Some(Value::Number(n)) => n.as_u64().map(Some).ok_or_else(|| {
+            InvalidParamsError::new(format!("argument `{key}` must be a non-negative integer"))
+        }),
         Some(_) => Err(InvalidParamsError::new(format!(
             "argument `{key}` must be a non-negative integer"
         ))),
@@ -932,10 +972,7 @@ fn parse_opt_usize_nonzero(
         .map_err(|_| InvalidParamsError::new(format!("argument `{key}` is out of range")))
 }
 
-fn parse_opt_u16_vec(
-    args: &Map<String, Value>,
-    key: &str,
-) -> Result<Vec<u16>, InvalidParamsError> {
+fn parse_opt_u16_vec(args: &Map<String, Value>, key: &str) -> Result<Vec<u16>, InvalidParamsError> {
     let Some(val) = args.get(key) else {
         return Ok(Vec::new());
     };

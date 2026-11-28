@@ -143,7 +143,10 @@ fn sample_snapshot(captured_at: &str) -> Snapshot {
     ];
 
     let mut headers = BTreeMap::new();
-    headers.insert("Authorization".into(), "Bearer supersecretvalue12345".into());
+    headers.insert(
+        "Authorization".into(),
+        "Bearer supersecretvalue12345".into(),
+    );
     snap.network.requests = vec![NetRequest {
         method: "GET".into(),
         url: "http://localhost:3000/api/orders?api_key=sk-1234567890abcdef123456".into(),
@@ -175,7 +178,8 @@ fn sample_snapshot(captured_at: &str) -> Snapshot {
             kind: StorageKind::LocalStorage,
             scope: None,
             key: "auth_token".into(),
-            value: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1c2VyIjoiYWRtaW4ifQ.sigVALUE987654".into(),
+            value: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1c2VyIjoiYWRtaW4ifQ.sigVALUE987654"
+                .into(),
             flags: vec![],
         },
         StorageItem {
@@ -227,11 +231,7 @@ fn make_temp_store() -> (TempDir, SnapshotStore) {
     (dir, store)
 }
 
-fn run_ndjson(
-    backend: &dyn McpBackend,
-    store: &SnapshotStore,
-    lines: &[&str],
-) -> Vec<Value> {
+fn run_ndjson(backend: &dyn McpBackend, store: &SnapshotStore, lines: &[&str]) -> Vec<Value> {
     let input = format!("{}\n", lines.join("\n"));
     let mut output = Vec::new();
     serve_io(backend, store, Cursor::new(input), &mut output).unwrap();
@@ -424,8 +424,14 @@ fn see_redacts_by_default_respects_budget_and_forwards_options() {
     assert!(req.options.include_bodies);
     assert!(req.options.redact);
     assert_eq!(req.options.timeout_ms, 3000);
-    assert_eq!(req.options.log_paths, vec![PathBuf::from(r"C:\logs\acme.log")]);
-    assert_eq!(req.options.storage_dirs, vec![PathBuf::from(r"C:\data\acme")]);
+    assert_eq!(
+        req.options.log_paths,
+        vec![PathBuf::from(r"C:\logs\acme.log")]
+    );
+    assert_eq!(
+        req.options.storage_dirs,
+        vec![PathBuf::from(r"C:\data\acme")]
+    );
 
     // 2. Tight budget enforces truncation within budget.
     let tight = server
@@ -473,7 +479,7 @@ fn capture_see_diff_and_appsnap_diff_round_trip() {
     let backend = MockBackend::new(sample_targets(), base_snap.clone());
     let mut server = McpServer::new(&backend, &store);
 
-    // 1. `appsnap_see` with `diff: true` before any capture notes missing baseline.
+    // 1. `appsnap_see` with `diff: true` before any capture notes missing baseline AND saves baseline.
     let no_base = server
         .handle_value(json!({
             "jsonrpc": "2.0",
@@ -485,9 +491,31 @@ fn capture_see_diff_and_appsnap_diff_round_trip() {
             }
         }))
         .unwrap();
-    assert!(extract_tool_text(&no_base).contains("no previous snapshot"));
+    let no_base_text = extract_tool_text(&no_base);
+    assert!(no_base_text.contains("no previous snapshot"));
+    assert!(no_base_text.contains("saved baseline"));
+    assert_eq!(store.list_history(None).unwrap().len(), 1);
+
+    // 1b. Immediate repeat `appsnap_see(diff: true)` with identical state -> "unchanged" (without duplicate save).
+    let mut same_after_base = base_snap.clone();
+    same_after_base.captured_at = "2026-11-28T03:00:30Z".into();
+    backend.set_snapshot(same_after_base);
+    let unchanged_base = server
+        .handle_value(json!({
+            "jsonrpc": "2.0",
+            "id": 101,
+            "method": "tools/call",
+            "params": {
+                "name": "appsnap_see",
+                "arguments": { "target": "Acme", "diff": true }
+            }
+        }))
+        .unwrap();
+    assert_eq!(extract_tool_text(&unchanged_base), "unchanged");
+    assert_eq!(store.list_history(None).unwrap().len(), 1);
 
     // 2. `appsnap_capture` saves `.json` + `.txt` and returns paths + 1-line summary.
+    backend.set_snapshot(base_snap.clone());
     let cap1 = server
         .handle_value(json!({
             "jsonrpc": "2.0",
@@ -505,7 +533,7 @@ fn capture_see_diff_and_appsnap_diff_round_trip() {
     assert!(cap1_text.contains("summary: \"Acme Dashboard\" (cdp+native)"));
 
     let history1 = store.list_history(None).unwrap();
-    assert_eq!(history1.len(), 1);
+    assert_eq!(history1.len(), 2);
     let saved_txt = std::fs::read_to_string(history1[0].txt_path.as_ref().unwrap()).unwrap();
     assert!(saved_txt.contains("<REDACTED:jwt>"));
     assert!(!saved_txt.contains("sess_live_abcdef999999"));
@@ -562,6 +590,21 @@ fn capture_see_diff_and_appsnap_diff_round_trip() {
     assert!(delta_text.contains("[storage]"));
     assert!(delta_text.contains("light"));
 
+    // 4b. Because `appsnap_see(diff: true)` saved the changed snapshot as the new latest,
+    //     another `appsnap_see(diff: true)` with the same mutated state returns "unchanged".
+    let unchanged_after_delta = server
+        .handle_value(json!({
+            "jsonrpc": "2.0",
+            "id": 102,
+            "method": "tools/call",
+            "params": {
+                "name": "appsnap_see",
+                "arguments": { "target": "Acme", "diff": true }
+            }
+        }))
+        .unwrap();
+    assert_eq!(extract_tool_text(&unchanged_after_delta), "unchanged");
+
     // 5. Capture second snapshot as JSON metadata, then run `appsnap_diff` by ID and by file path.
     let cap2 = server
         .handle_value(json!({
@@ -615,7 +658,12 @@ fn capture_see_diff_and_appsnap_diff_round_trip() {
     assert_eq!(extract_tool_text(&diff_same), "unchanged");
 
     // Diff two `.txt` file paths directly (text-line fallback).
-    let txt1 = history1[0].txt_path.as_ref().unwrap().to_string_lossy().to_string();
+    let txt1 = history1[0]
+        .txt_path
+        .as_ref()
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
     let txt2 = cap2_meta["txt_path"].as_str().unwrap().to_string();
     let diff_txt = server
         .handle_value(json!({
@@ -852,4 +900,95 @@ fn content_length_framing_round_trip_and_size_cap() {
     assert!(out_str.contains("Content-Length: "));
     assert!(out_str.contains(r#""id":7"#));
     assert!(out_str.contains(r#""result":{}"#));
+}
+
+#[test]
+fn content_type_before_content_length_and_invalid_headers() {
+    let (_dir, store) = make_temp_store();
+    let backend = MockBackend::new(sample_targets(), sample_snapshot("2026-11-28T03:00:00Z"));
+    let mut server = McpServer::new(&backend, &store);
+
+    let ping_body = r#"{"jsonrpc":"2.0","id":11,"method":"ping"}"#;
+    let missing_len_stream = "Content-Type: application/vscode-jsonrpc; charset=utf-8\r\n\r\n";
+    let valid_stream = format!(
+        "Content-Type: application/vscode-jsonrpc; charset=utf-8\r\nContent-Length: {}\r\n\r\n{}",
+        ping_body.len(),
+        ping_body
+    );
+
+    let mut out_valid = Vec::new();
+    server
+        .serve_io(Cursor::new(valid_stream), &mut out_valid)
+        .unwrap();
+    let valid_str = String::from_utf8(out_valid).unwrap();
+    assert!(valid_str.contains("Content-Length: "));
+    assert!(valid_str.contains(r#""id":11"#));
+    assert!(valid_str.contains(r#""result":{}"#));
+
+    let mut out_missing = Vec::new();
+    server
+        .serve_io(Cursor::new(missing_len_stream), &mut out_missing)
+        .unwrap();
+    let missing_str = String::from_utf8(out_missing).unwrap();
+    assert!(missing_str.contains("Content-Length: "));
+    assert!(missing_str.contains("missing Content-Length"));
+}
+
+#[test]
+fn targets_empty_hint_pid_dedup_and_cdp_adr006_refusal() {
+    let (_dir, store) = make_temp_store();
+
+    // 1. Empty targets prints helpful hint.
+    let empty_backend = MockBackend::new(vec![], sample_snapshot("2026-11-28T03:00:00Z"));
+    let mut empty_server = McpServer::new(&empty_backend, &store);
+    let empty_resp = empty_server
+        .handle_value(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "appsnap_targets", "arguments": {} }
+        }))
+        .unwrap();
+    let empty_text = extract_tool_text(&empty_resp);
+    assert!(empty_text.contains("no targets found"));
+    assert!(empty_text.contains("pid"));
+    assert!(empty_text.contains("cdp"));
+
+    // 2. Detail containing `(pid N)` does not duplicate `(pid=N)`.
+    let dup_targets = vec![TargetDescriptor {
+        id: "native:pid-555-hwnd-0x10".into(),
+        kind: TargetKind::Native,
+        title: "Sample".into(),
+        detail: "sample.exe (pid 555)".into(),
+        pid: Some(555),
+        cdp_endpoint: None,
+    }];
+    let dup_backend = MockBackend::new(dup_targets, sample_snapshot("2026-11-28T03:00:00Z"));
+    let mut dup_server = McpServer::new(&dup_backend, &store);
+    let dup_resp = dup_server
+        .handle_value(json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "appsnap_targets", "arguments": {} }
+        }))
+        .unwrap();
+    let dup_text = extract_tool_text(&dup_resp);
+    assert!(dup_text.contains("sample.exe (pid 555)"));
+    assert!(!dup_text.contains("(pid=555)"));
+
+    // 3. `cdp` argument matching ADR-006 denylist is refused before backend call.
+    let denied_cdp = dup_server
+        .handle_value(json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "appsnap_see",
+                "arguments": { "cdp": "http://127.0.0.1:9090/sing-box" }
+            }
+        }))
+        .unwrap();
+    assert_eq!(denied_cdp["result"]["isError"], true);
+    assert!(extract_tool_text(&denied_cdp).contains("ADR-006"));
 }
