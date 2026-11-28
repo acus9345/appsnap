@@ -33,6 +33,7 @@ enum MockMode {
     OversizedWsFrame,
     OversizedHttpBody,
     VersionFallbackOnly,
+    UserinfoInPageUrl,
 }
 
 struct MockCdpServer {
@@ -681,8 +682,13 @@ fn handle_ws_session(
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 let value = if expr.contains("innerWidth") {
+                    let page_url = if mode == MockMode::UserinfoInPageUrl {
+                        "http://admin:SuperSecretPass!99@localhost:3000/orders"
+                    } else {
+                        "http://localhost:3000/orders?api_key=sk-supersecretkey1234567890"
+                    };
                     json!({
-                        "url": "http://localhost:3000/orders?api_key=sk-supersecretkey1234567890",
+                        "url": page_url,
                         "title": "Orders — Acme",
                         "width": 1440,
                         "height": 900
@@ -804,7 +810,11 @@ fn discovery_lists_targets_fetches_version_and_filters_adr006() {
     let server = MockCdpServer::start(MockMode::Full);
 
     let targets = discover_cdp_targets(&[server.port], 500);
-    assert_eq!(targets.len(), 1, "expected only normal page target, got {targets:?}");
+    assert_eq!(
+        targets.len(),
+        1,
+        "expected only normal page target, got {targets:?}"
+    );
     assert_eq!(targets[0].kind, TargetKind::Cdp);
     assert_eq!(targets[0].title, "Orders — Acme");
     assert_eq!(targets[0].cdp_endpoint, Some(server.ws_endpoint()));
@@ -859,13 +869,15 @@ fn full_capture_all_four_sections_and_redaction_via_run_collectors() {
     );
 
     // [ui]
-    assert!(snap.ui.nodes.iter().any(|n| n.role == "nav" && n.name == "Main"));
     assert!(
         snap.ui
             .nodes
             .iter()
-            .any(|n| n.role == "link" && n.name == "Orders" && n.states.contains(&"current".to_string()))
+            .any(|n| n.role == "nav" && n.name == "Main")
     );
+    assert!(snap.ui.nodes.iter().any(|n| n.role == "link"
+        && n.name == "Orders"
+        && n.states.contains(&"current".to_string())));
     let search = snap
         .ui
         .nodes
@@ -948,9 +960,7 @@ fn full_capture_all_four_sections_and_redaction_via_run_collectors() {
             .any(|i| i.kind == StorageKind::LocalStorage && i.key == "theme" && i.value == "dark")
     );
     assert!(snap.storage.items.iter().any(|i| {
-        i.kind == StorageKind::LocalStorage
-            && i.key == "auth_token"
-            && i.value == "<REDACTED:jwt>"
+        i.kind == StorageKind::LocalStorage && i.key == "auth_token" && i.value == "<REDACTED:jwt>"
     }));
     assert!(snap.storage.items.iter().any(|i| {
         i.kind == StorageKind::SessionStorage && i.key == "draft_search" && i.value == "ORD-99"
@@ -964,7 +974,11 @@ fn full_capture_all_four_sections_and_redaction_via_run_collectors() {
     assert_eq!(session_cookie.value, "<REDACTED>");
     assert!(session_cookie.flags.contains(&"HttpOnly".to_string()));
     assert!(session_cookie.flags.contains(&"SameSite=Lax".to_string()));
-    assert!(session_cookie.flags.contains(&"domain=localhost".to_string()));
+    assert!(
+        session_cookie
+            .flags
+            .contains(&"domain=localhost".to_string())
+    );
 
     let idb = snap
         .storage
@@ -995,8 +1009,14 @@ fn full_capture_all_four_sections_and_redaction_via_run_collectors() {
         "supersecretqueryval",
         "rawcookievalue123",
     ] {
-        assert!(!text.contains(secret), "leaked secret `{secret}` in text:\n{text}");
-        assert!(!json_out.contains(secret), "leaked secret `{secret}` in JSON");
+        assert!(
+            !text.contains(secret),
+            "leaked secret `{secret}` in text:\n{text}"
+        );
+        assert!(
+            !json_out.contains(secret),
+            "leaked secret `{secret}` in JSON"
+        );
     }
     assert!(text.contains("[ui]"));
     assert!(text.contains("[logs]"));
@@ -1189,4 +1209,34 @@ fn max_frame_bytes_rejects_oversized_http_and_ws_payloads() {
         .collect(&opts_ui, &mut snap2)
         .expect_err("oversized WS frame must be rejected");
     assert!(matches!(err, CollectorError::Protocol(_)), "got {err:?}");
+}
+
+#[test]
+fn storage_scope_strips_userinfo_from_page_url() {
+    let server = MockCdpServer::start(MockMode::UserinfoInPageUrl);
+    let collector = CdpCollector::new(server.ws_endpoint());
+    let opts = CaptureOptions {
+        sections: SectionMask {
+            ui: false,
+            logs: false,
+            network: false,
+            storage: true,
+        },
+        timeout_ms: 2_000,
+        ..CaptureOptions::default()
+    };
+
+    let mut snap = Snapshot::new(TargetMeta::default(), "2026-11-28T02:45:00Z");
+    collector
+        .collect(&opts, &mut snap)
+        .expect("storage capture with userinfo URL should succeed");
+
+    assert!(!snap.storage.items.is_empty());
+    for item in &snap.storage.items {
+        if let Some(scope) = item.scope.as_deref() {
+            assert_eq!(scope, "http://localhost:3000");
+            assert!(!scope.contains("admin"));
+            assert!(!scope.contains("SuperSecretPass"));
+        }
+    }
 }

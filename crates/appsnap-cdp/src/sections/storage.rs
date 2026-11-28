@@ -52,6 +52,7 @@ const IDB_SUMMARY_JS: &str = r#"(async () => {
         try {
           const req = indexedDB.open(info.name);
           req.onerror = () => resolve([]);
+          req.onblocked = () => resolve([]);
           req.onsuccess = () => {
             const db = req.result;
             const names = Array.from(db.objectStoreNames || []);
@@ -106,18 +107,35 @@ pub(crate) fn collect_storage(
     timeout_ms: u64,
     out: &mut Snapshot,
 ) -> Result<(), CollectorError> {
-    let origin = out
-        .target
-        .url
-        .as_deref()
-        .and_then(extract_security_origin);
+    let origin = out.target.url.as_deref().and_then(extract_security_origin);
 
     let mut total_seen = out.storage.effective_total();
 
-    collect_web_storage(client, origin.as_deref(), overall_deadline, timeout_ms, out, &mut total_seen)?;
+    collect_web_storage(
+        client,
+        origin.as_deref(),
+        overall_deadline,
+        timeout_ms,
+        out,
+        &mut total_seen,
+    )?;
     collect_cookies(client, overall_deadline, timeout_ms, out, &mut total_seen)?;
-    collect_indexed_db(client, origin.as_deref(), overall_deadline, timeout_ms, out, &mut total_seen)?;
-    collect_cache_storage(client, origin.as_deref(), overall_deadline, timeout_ms, out, &mut total_seen)?;
+    collect_indexed_db(
+        client,
+        origin.as_deref(),
+        overall_deadline,
+        timeout_ms,
+        out,
+        &mut total_seen,
+    )?;
+    collect_cache_storage(
+        client,
+        origin.as_deref(),
+        overall_deadline,
+        timeout_ms,
+        out,
+        &mut total_seen,
+    )?;
 
     if out.storage.truncated {
         out.storage.total_count = Some(total_seen);
@@ -215,10 +233,18 @@ fn collect_cookies(
             .to_string();
 
         let mut flags = Vec::new();
-        if cookie.get("httpOnly").and_then(Value::as_bool).unwrap_or(false) {
+        if cookie
+            .get("httpOnly")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
             flags.push("HttpOnly".to_string());
         }
-        if cookie.get("secure").and_then(Value::as_bool).unwrap_or(false) {
+        if cookie
+            .get("secure")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
             flags.push("Secure".to_string());
         }
         if let Some(same_site) = cookie
@@ -537,4 +563,17 @@ fn collect_cache_storage(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::IDB_SUMMARY_JS;
+
+    #[test]
+    fn idb_summary_js_handles_onblocked() {
+        assert!(
+            IDB_SUMMARY_JS.contains("req.onblocked = () => resolve([])"),
+            "IDB_SUMMARY_JS must attach an onblocked handler so blocked opens do not hang"
+        );
+    }
 }
