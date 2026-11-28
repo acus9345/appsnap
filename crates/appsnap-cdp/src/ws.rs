@@ -73,8 +73,12 @@ impl WsStream {
         );
         write_all_until(&mut stream, handshake.as_bytes(), deadline, timeout_ms)?;
 
-        let (header_bytes, leftover) =
-            read_until_header_end(&mut stream, deadline, timeout_ms, MAX_HANDSHAKE_HEADER_BYTES)?;
+        let (header_bytes, leftover) = read_until_header_end(
+            &mut stream,
+            deadline,
+            timeout_ms,
+            MAX_HANDSHAKE_HEADER_BYTES,
+        )?;
         let header_text = std::str::from_utf8(&header_bytes).map_err(|_| {
             CollectorError::Protocol("WebSocket handshake headers are not valid UTF-8".to_string())
         })?;

@@ -55,7 +55,13 @@ impl CdpClient {
         allow_remote: bool,
     ) -> Result<Self, CollectorError> {
         let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1));
-        Self::connect_until(endpoint, deadline, timeout_ms, max_frame_bytes, allow_remote)
+        Self::connect_until(
+            endpoint,
+            deadline,
+            timeout_ms,
+            max_frame_bytes,
+            allow_remote,
+        )
     }
 
     /// Connects to a `ws://` CDP debugger endpoint with an explicit `deadline`.
@@ -66,7 +72,13 @@ impl CdpClient {
         max_frame_bytes: usize,
         allow_remote: bool,
     ) -> Result<Self, CollectorError> {
-        let ws = WsStream::connect(endpoint, deadline, timeout_ms, max_frame_bytes, allow_remote)?;
+        let ws = WsStream::connect(
+            endpoint,
+            deadline,
+            timeout_ms,
+            max_frame_bytes,
+            allow_remote,
+        )?;
         Ok(Self {
             ws,
             next_id: 1,

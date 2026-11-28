@@ -81,7 +81,11 @@ pub(crate) fn collect_page_meta(
     let deadline = rpc_deadline(overall_deadline, timeout_ms);
     if let Some(val) = runtime_eval_value(client, PAGE_META_JS, false, deadline, timeout_ms)? {
         if val.is_object() {
-            if let Some(url) = val.get("url").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            if let Some(url) = val
+                .get("url")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
                 out.target.url = Some(url.to_string());
             }
             if let Some(title) = val
@@ -104,7 +108,9 @@ pub(crate) fn collect_page_meta(
 
     if out.target.viewport.is_none() {
         let deadline = rpc_deadline(overall_deadline, timeout_ms);
-        if let Ok(metrics) = client.call_raw("Page.getLayoutMetrics", json!({}), deadline, timeout_ms)? {
+        if let Ok(metrics) =
+            client.call_raw("Page.getLayoutMetrics", json!({}), deadline, timeout_ms)?
+        {
             let vp = metrics
                 .get("cssLayoutViewport")
                 .or_else(|| metrics.get("layoutViewport"))
@@ -147,7 +153,12 @@ pub(crate) fn collect_ui(
     out: &mut Snapshot,
 ) -> Result<(), CollectorError> {
     let deadline = rpc_deadline(overall_deadline, timeout_ms);
-    if let Ok(val) = client.call_raw("Accessibility.getFullAXTree", json!({}), deadline, timeout_ms)? {
+    if let Ok(val) = client.call_raw(
+        "Accessibility.getFullAXTree",
+        json!({}),
+        deadline,
+        timeout_ms,
+    )? {
         if let Some(nodes) = val.get("nodes").and_then(Value::as_array) {
             let parsed = parse_ax_tree(nodes);
             if !parsed.nodes.is_empty() {
@@ -278,7 +289,10 @@ pub(crate) fn parse_ax_tree(raw_nodes: &[Value]) -> ParsedUi {
             return;
         }
         let node = &raw_nodes[idx];
-        let ignored = node.get("ignored").and_then(Value::as_bool).unwrap_or(false);
+        let ignored = node
+            .get("ignored")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let raw_role = ax_str_field(node, "role").unwrap_or_default();
         let name = ax_str_field(node, "name").unwrap_or_default();
         let value = ax_str_field(node, "value").filter(|v| !v.is_empty());
@@ -292,7 +306,11 @@ pub(crate) fn parse_ax_tree(raw_nodes: &[Value]) -> ParsedUi {
             )
             || (matches!(
                 role_lower.as_str(),
-                "generic" | "genericcontainer" | "layouttable" | "layouttablerow" | "layouttablecell"
+                "generic"
+                    | "genericcontainer"
+                    | "layouttable"
+                    | "layouttablerow"
+                    | "layouttablecell"
             ) && name.is_empty()
                 && value.is_none()
                 && states.is_empty());
@@ -439,16 +457,14 @@ fn extract_ax_states(node: &Value) -> (Vec<String>, bool, bool) {
             }
             "invalid" => {
                 if bool_true
-                    || str_val
-                        .is_some_and(|s| !s.is_empty() && !s.eq_ignore_ascii_case("false"))
+                    || str_val.is_some_and(|s| !s.is_empty() && !s.eq_ignore_ascii_case("false"))
                 {
                     states.push("invalid".to_string());
                 }
             }
             "current" => {
                 if bool_true
-                    || str_val
-                        .is_some_and(|s| !s.is_empty() && !s.eq_ignore_ascii_case("false"))
+                    || str_val.is_some_and(|s| !s.is_empty() && !s.eq_ignore_ascii_case("false"))
                 {
                     states.push("current".to_string());
                 }
@@ -521,7 +537,10 @@ pub(crate) fn parse_dom_tree(root: &Value) -> ParsedUi {
                 .unwrap_or("")
                 .to_ascii_lowercase();
 
-            if matches!(tag.as_str(), "script" | "style" | "noscript" | "head" | "meta" | "link") {
+            if matches!(
+                tag.as_str(),
+                "script" | "style" | "noscript" | "head" | "meta" | "link"
+            ) {
                 return;
             }
 
@@ -580,7 +599,12 @@ pub(crate) fn parse_dom_tree(root: &Value) -> ParsedUi {
                     .get("value")
                     .cloned()
                     .filter(|v| !v.is_empty())
-                    .filter(|_| matches!(role.as_str(), "input" | "password" | "searchbox" | "combobox"));
+                    .filter(|_| {
+                        matches!(
+                            role.as_str(),
+                            "input" | "password" | "searchbox" | "combobox"
+                        )
+                    });
 
                 *total_count += 1;
                 if nodes.len() < MAX_UI_NODES {

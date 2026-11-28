@@ -48,9 +48,9 @@ impl CdpEndpoint {
 
         // Bare port shorthand: e.g. "9222"
         if trimmed.bytes().all(|b| b.is_ascii_digit()) {
-            let port: u16 = trimmed.parse().map_err(|_| {
-                CollectorError::Connection(format!("invalid CDP port `{trimmed}`"))
-            })?;
+            let port: u16 = trimmed
+                .parse()
+                .map_err(|_| CollectorError::Connection(format!("invalid CDP port `{trimmed}`")))?;
             if port == 0 {
                 return Err(CollectorError::Connection(
                     "CDP port must be non-zero".to_string(),
@@ -64,24 +64,25 @@ impl CdpEndpoint {
             });
         }
 
-        let (scheme, rest, default_port) = if let Some(r) = strip_prefix_ignore_ascii_case(trimmed, "http://") {
-            (EndpointScheme::Http, r, 80u16)
-        } else if let Some(r) = strip_prefix_ignore_ascii_case(trimmed, "ws://") {
-            (EndpointScheme::Ws, r, 80u16)
-        } else if strip_prefix_ignore_ascii_case(trimmed, "https://").is_some()
-            || strip_prefix_ignore_ascii_case(trimmed, "wss://").is_some()
-        {
-            return Err(CollectorError::Unsupported(format!(
-                "TLS CDP endpoints (`https://` / `wss://`) are not supported: `{trimmed}`"
-            )));
-        } else if trimmed.contains("://") {
-            return Err(CollectorError::Unsupported(format!(
-                "unsupported CDP URL scheme in `{trimmed}`"
-            )));
-        } else {
-            // host:port[/path] shorthand
-            (EndpointScheme::Http, trimmed, 9222u16)
-        };
+        let (scheme, rest, default_port) =
+            if let Some(r) = strip_prefix_ignore_ascii_case(trimmed, "http://") {
+                (EndpointScheme::Http, r, 80u16)
+            } else if let Some(r) = strip_prefix_ignore_ascii_case(trimmed, "ws://") {
+                (EndpointScheme::Ws, r, 80u16)
+            } else if strip_prefix_ignore_ascii_case(trimmed, "https://").is_some()
+                || strip_prefix_ignore_ascii_case(trimmed, "wss://").is_some()
+            {
+                return Err(CollectorError::Unsupported(format!(
+                    "TLS CDP endpoints (`https://` / `wss://`) are not supported: `{trimmed}`"
+                )));
+            } else if trimmed.contains("://") {
+                return Err(CollectorError::Unsupported(format!(
+                    "unsupported CDP URL scheme in `{trimmed}`"
+                )));
+            } else {
+                // host:port[/path] shorthand
+                (EndpointScheme::Http, trimmed, 9222u16)
+            };
 
         let (authority, path) = match rest.find(['/', '?']) {
             Some(idx) => {
@@ -229,7 +230,8 @@ pub fn is_loopback_host(host: &str) -> bool {
     clean.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
-/// Extracts `scheme://host[:port]` security origin from an HTTP/HTTPS URL.
+/// Extracts `scheme://host[:port]` security origin from an HTTP/HTTPS URL,
+/// stripping any embedded userinfo (`user:pass@`).
 #[must_use]
 pub fn extract_security_origin(url: &str) -> Option<String> {
     let trimmed = url.trim();
@@ -239,16 +241,19 @@ pub fn extract_security_origin(url: &str) -> Option<String> {
         return None;
     }
     let rest = &trimmed[scheme_end + 3..];
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority_end = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
     let authority = &rest[..authority_end];
-    if authority.is_empty() {
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    if host_port.is_empty() {
         return None;
     }
-    Some(format!("{}://{authority}", scheme.to_ascii_lowercase()))
+    Some(format!("{}://{host_port}", scheme.to_ascii_lowercase()))
 }
 
 fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() < prefix.len() {
+    if s.len() < prefix.len() || !s.is_char_boundary(prefix.len()) {
         return None;
     }
     let (head, tail) = s.split_at(prefix.len());
@@ -274,9 +279,9 @@ fn parse_authority(authority: &str, default_port: u16) -> Result<(String, u16), 
         let port = if remainder.is_empty() {
             default_port
         } else if let Some(port_str) = remainder.strip_prefix(':') {
-            port_str.parse::<u16>().map_err(|_| {
-                CollectorError::Connection(format!("invalid port in `{authority}`"))
-            })?
+            port_str
+                .parse::<u16>()
+                .map_err(|_| CollectorError::Connection(format!("invalid port in `{authority}`")))?
         } else {
             return Err(CollectorError::Connection(format!(
                 "unexpected characters after IPv6 address in `{authority}`"
@@ -366,6 +371,47 @@ mod tests {
             extract_security_origin("https://app.example.com/path#hash"),
             Some("https://app.example.com".to_string())
         );
+        assert_eq!(
+            extract_security_origin("http://user:supersecret@localhost:3000/orders?q=1"),
+            Some("http://localhost:3000".to_string())
+        );
+        assert_eq!(
+            extract_security_origin("https://token123@app.example.com/path"),
+            Some("https://app.example.com".to_string())
+        );
+        assert_eq!(
+            extract_security_origin("http://a@b@[::1]:3000/path"),
+            Some("http://[::1]:3000".to_string())
+        );
+        assert_eq!(
+            extract_security_origin(r"http://user:pass@evil.com\@good.com/"),
+            Some("http://evil.com".to_string())
+        );
+        assert_eq!(extract_security_origin("http://user:pass@/path"), None);
+        assert_eq!(extract_security_origin("http://@"), None);
         assert_eq!(extract_security_origin("about:blank"), None);
+    }
+
+    #[test]
+    fn non_ascii_endpoint_inputs_do_not_panic() {
+        for input in [
+            "測試xx",
+            "測試x",
+            "測測試",
+            "🎉🎉🎉",
+            "測試://127.0.0.1:9222",
+            "HTTP://127.0.0.1:9222/json/list",
+            "WS://127.0.0.1:9222/devtools/page/1",
+        ] {
+            let _ = CdpEndpoint::parse(input);
+        }
+        assert!(strip_prefix_ignore_ascii_case("測試xx", "ws://").is_none());
+        assert!(strip_prefix_ignore_ascii_case("測測試", "http://").is_none());
+        assert!(strip_prefix_ignore_ascii_case("測測試", "https://").is_none());
+        assert!(strip_prefix_ignore_ascii_case("🎉🎉🎉", "wss://").is_none());
+        assert_eq!(
+            strip_prefix_ignore_ascii_case("HTTP://127.0.0.1:9222", "http://"),
+            Some("127.0.0.1:9222")
+        );
     }
 }

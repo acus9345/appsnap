@@ -148,7 +148,10 @@ pub fn http_get_json<T: serde::de::DeserializeOwned>(
     })
 }
 
-pub(crate) fn remaining_until(deadline: Instant, timeout_ms: u64) -> Result<Duration, CollectorError> {
+pub(crate) fn remaining_until(
+    deadline: Instant,
+    timeout_ms: u64,
+) -> Result<Duration, CollectorError> {
     let now = Instant::now();
     if now >= deadline {
         return Err(CollectorError::Timeout {
@@ -263,9 +266,9 @@ pub(crate) fn parse_status_code(status_line: &str) -> Result<u16, CollectorError
     let code_str = parts.next().ok_or_else(|| {
         CollectorError::Protocol(format!("missing status code in `{status_line}`"))
     })?;
-    code_str.parse::<u16>().map_err(|_| {
-        CollectorError::Protocol(format!("invalid HTTP status code `{code_str}`"))
-    })
+    code_str
+        .parse::<u16>()
+        .map_err(|_| CollectorError::Protocol(format!("invalid HTTP status code `{code_str}`")))
 }
 
 fn read_exact_body(
@@ -352,9 +355,8 @@ fn read_chunked_body(
             buf.extend_from_slice(&tmp[..n]);
         };
 
-        let size_line = std::str::from_utf8(&buf[..line_end]).map_err(|_| {
-            CollectorError::Protocol("non-UTF-8 HTTP chunk size line".to_string())
-        })?;
+        let size_line = std::str::from_utf8(&buf[..line_end])
+            .map_err(|_| CollectorError::Protocol("non-UTF-8 HTTP chunk size line".to_string()))?;
         let size_hex = size_line.split(';').next().unwrap_or("").trim();
         let chunk_size = usize::from_str_radix(size_hex, 16).map_err(|_| {
             CollectorError::Protocol(format!("invalid HTTP chunk size `{size_hex}`"))

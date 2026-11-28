@@ -155,8 +155,12 @@ pub(crate) fn fetch_cdp_version_bounded(
     parsed.ensure_loopback(allow_remote)?;
 
     let version_ep = parsed.with_path("/json/version");
-    let info: CdpVersionInfo =
-        http_get_json(&version_ep, timeout_ms.max(1), max_frame_bytes, allow_remote)?;
+    let info: CdpVersionInfo = http_get_json(
+        &version_ep,
+        timeout_ms.max(1),
+        max_frame_bytes,
+        allow_remote,
+    )?;
 
     if let Some(ws_url) = info.web_socket_debugger_url.as_deref() {
         validate_ws_debugger_url(ws_url, allow_remote)?;
@@ -239,10 +243,7 @@ pub fn discover_cdp_targets_with_options(opts: &CdpDiscoveryOptions) -> Vec<Targ
     for handle in handles {
         if let Ok(found) = handle.join() {
             for desc in found {
-                let dedup_key = desc
-                    .cdp_endpoint
-                    .clone()
-                    .unwrap_or_else(|| desc.id.clone());
+                let dedup_key = desc.cdp_endpoint.clone().unwrap_or_else(|| desc.id.clone());
                 if seen_ws.insert(dedup_key) {
                     raw_targets.push(desc);
                 }
