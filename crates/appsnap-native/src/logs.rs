@@ -2,7 +2,7 @@
 //! buffer + runner helper (`appsnap run`).
 
 use std::collections::VecDeque;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use appsnap_core::denylist::{check_path, check_process, is_denied_text};
 use appsnap_core::{CollectorError, LogEntry, LogLevel, LogsSection, MAX_LOG_ENTRIES};
-use chrono::Local;
+use chrono::Utc;
 
 /// Default maximum tail bytes read from the end of each log file (256 KiB).
 pub const DEFAULT_LOG_TAIL_BYTES: usize = 256 * 1024;
@@ -49,7 +49,10 @@ fn split_leading_timestamp(line: &str) -> (Option<String>, &str) {
     {
         let candidate = &after_open[..close];
         if looks_like_timestamp(candidate) {
-            return (Some(candidate.to_string()), after_open[close + 1..].trim_start());
+            return (
+                Some(candidate.to_string()),
+                after_open[close + 1..].trim_start(),
+            );
         }
     }
 
@@ -139,6 +142,23 @@ pub fn tail_log_file(
     max_bytes: usize,
 ) -> Result<(Vec<LogEntry>, usize, bool), CollectorError> {
     check_path(path)?;
+
+    let sym_meta = fs::symlink_metadata(path)?;
+    if sym_meta.file_type().is_symlink() {
+        return Err(CollectorError::Unsupported(format!(
+            "refusing to follow symlink log path `{}`",
+            path.display()
+        )));
+    }
+    if !sym_meta.is_file() {
+        return Err(CollectorError::Unsupported(format!(
+            "log path `{}` is not a regular file",
+            path.display()
+        )));
+    }
+    if let Ok(canon) = fs::canonicalize(path) {
+        check_path(&canon)?;
+    }
 
     let mut file = File::open(path)?;
     let file_len = file.metadata()?.len();
@@ -282,7 +302,7 @@ impl ChildLogBuffer {
         };
         let mut entry = parse_log_line(stream, clipped, default_level);
         if entry.timestamp.is_none() {
-            entry.timestamp = Some(Local::now().format("%H:%M:%S%.3f").to_string());
+            entry.timestamp = Some(Utc::now().format("%H:%M:%S%.3fZ").to_string());
         }
 
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());

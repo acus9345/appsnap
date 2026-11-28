@@ -137,7 +137,7 @@ impl ResolvedNativeTarget {
             .filter(|s| !s.trim().is_empty())
             .map(ToOwned::to_owned)
             .unwrap_or_else(|| self.process.name.clone());
-        let mut detail = format!("{} (pid {})", self.process.name, self.pid);
+        let mut detail = self.process.name.clone();
         if let Some(ep) = &self.cdp_endpoint {
             detail.push_str(&format!(" [cdp: {ep}]"));
         }
@@ -240,11 +240,7 @@ pub fn check_process_info(info: &ProcessInfo) -> Result<(), CollectorError> {
 
 /// Returns `true` if the given process metadata matches the ADR-006 denylist.
 #[must_use]
-pub fn is_denied_process_entry(
-    name: &str,
-    exe_path: Option<&str>,
-    cmd_line: Option<&str>,
-) -> bool {
+pub fn is_denied_process_entry(name: &str, exe_path: Option<&str>, cmd_line: Option<&str>) -> bool {
     is_denied_process_name(name)
         || is_denied_path(name)
         || exe_path.is_some_and(is_denied_path)
@@ -290,7 +286,7 @@ pub fn discover_native_targets() -> Result<Vec<TargetDescriptor>, CollectorError
             continue;
         }
 
-        let mut detail = format!("{name} (pid {})", win.pid);
+        let mut detail = name;
         if let Some(ep) = &cdp_endpoint {
             detail.push_str(&format!(" [cdp: {ep}]"));
         }
@@ -450,9 +446,8 @@ fn resolve_by_exe(exe_query: &str) -> Result<ResolvedNativeTarget, CollectorErro
 
     let snap = snapshot_processes()?;
     let windows = list_top_level_windows().unwrap_or_default();
-    let window_by_pid: HashMap<u32, WindowInfo> = windows
-        .into_iter()
-        .fold(HashMap::new(), |mut acc, w| {
+    let window_by_pid: HashMap<u32, WindowInfo> =
+        windows.into_iter().fold(HashMap::new(), |mut acc, w| {
             acc.entry(w.pid).or_insert(w);
             acc
         });
@@ -536,6 +531,9 @@ pub fn inspect_process(pid: u32) -> Result<ProcessInfo, CollectorError> {
         )));
     };
 
+    // Enforce ADR-006 on process name before issuing any `OpenProcess` calls.
+    check_process(Some(&row.name), None)?;
+
     let exe_path = query_exe_path(pid);
     let command_line = query_command_line(pid);
     let cdp_port = command_line
@@ -556,6 +554,9 @@ pub fn inspect_process(pid: u32) -> Result<ProcessInfo, CollectorError> {
                     continue;
                 }
                 if let Some(child_row) = snap.by_pid.get(&child) {
+                    if is_denied_process_name(&child_row.name) || is_denied_path(&child_row.name) {
+                        continue;
+                    }
                     let child_exe = query_exe_path(child);
                     if is_denied_process_entry(&child_row.name, child_exe.as_deref(), None) {
                         continue;
@@ -617,9 +618,7 @@ fn find_primary_window_for_pid_tree(pid: u32, child_pids: &[u32]) -> Option<Wind
     if let Some(direct) = windows.iter().find(|w| w.pid == pid) {
         return Some(direct.clone());
     }
-    windows
-        .into_iter()
-        .find(|w| child_pids.contains(&w.pid))
+    windows.into_iter().find(|w| child_pids.contains(&w.pid))
 }
 
 /// Lists visible, titled top-level windows, excluding ADR-006 denied processes.
@@ -630,6 +629,30 @@ pub fn list_top_level_windows() -> Result<Vec<WindowInfo>, CollectorError> {
         .into_iter()
         .filter(|w| !denied.contains(&w.pid) && !is_denied_text(&w.title))
         .collect())
+}
+
+/// Maximum UTF-16 code units allocated when querying a window title via
+/// `GetWindowTextW` (guards against adversarial/buggy huge lengths).
+pub const MAX_WINDOW_TITLE_CHARS: usize = 4096;
+
+/// Clamps a raw Win32 `GetWindowTextLengthW` return value to `0..=max_chars`.
+#[must_use]
+pub fn clamp_window_text_len(raw_len: i32, max_chars: usize) -> usize {
+    if raw_len <= 0 {
+        0
+    } else {
+        (raw_len as usize).min(max_chars)
+    }
+}
+
+/// Returns `true` when a `GetLastError()` code observed after `EnumWindows`
+/// returns `FALSE` indicates a non-interactive / headless window station or
+/// missing desktop rather than an actionable fault.
+#[must_use]
+pub const fn is_headless_enum_windows_error(win32_error: u32) -> bool {
+    // 0 = NO_ERROR, 5 = ERROR_ACCESS_DENIED, 87 = ERROR_INVALID_PARAMETER,
+    // 1400 = ERROR_INVALID_WINDOW_HANDLE
+    matches!(win32_error, 0 | 5 | 87 | 1400)
 }
 
 #[derive(Debug, Clone)]
@@ -650,7 +673,9 @@ mod platform {
     use super::*;
     use std::ffi::c_void;
     use std::mem::size_of;
-    use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, RECT};
+    use windows::Win32::Foundation::{
+        CloseHandle, GetLastError, HANDLE, HWND, LPARAM, NO_ERROR, RECT, SetLastError,
+    };
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
@@ -751,7 +776,12 @@ mod platform {
         let mut len = buf.len() as u32;
         // SAFETY: `buf` has capacity `len` UTF-16 code units.
         unsafe {
-            QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len)
+            QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_WIN32,
+                PWSTR(buf.as_mut_ptr()),
+                &mut len,
+            )
         }
         .ok()?;
         buf.truncate(len as usize);
@@ -835,83 +865,100 @@ mod platform {
     pub(super) fn list_top_level_windows_raw() -> Result<Vec<WindowInfo>, CollectorError> {
         let mut windows: Vec<WindowInfo> = Vec::new();
         let lparam = LPARAM(&mut windows as *mut Vec<WindowInfo> as isize);
+        // Clear any stale thread-local Win32 error (e.g. ERROR_NO_MORE_FILES from
+        // Toolhelp32) before calling `EnumWindows`, which may return FALSE in
+        // non-interactive/headless window stations without setting LastError.
+        // SAFETY: Thread-local Win32 error slot write.
+        unsafe { SetLastError(NO_ERROR) };
         // SAFETY: `enum_windows_proc` only borrows `windows` during the synchronous
         // `EnumWindows` call on this thread.
-        unsafe { EnumWindows(Some(enum_windows_proc), lparam) }
-            .map_err(|e| CollectorError::Other(format!("EnumWindows failed: {e}")))?;
+        if let Err(err) = unsafe { EnumWindows(Some(enum_windows_proc), lparam) } {
+            // SAFETY: Read thread-local Win32 error set by `EnumWindows`.
+            let last_err = unsafe { GetLastError() };
+            if is_headless_enum_windows_error(last_err.0) {
+                return Ok(windows);
+            }
+            return Err(CollectorError::Other(format!("EnumWindows failed: {err}")));
+        }
         Ok(windows)
     }
 
     unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        // SAFETY: `lparam` points to the caller's `Vec<WindowInfo>` for the
-        // duration of `EnumWindows`.
-        let out = unsafe { &mut *(lparam.0 as *mut Vec<WindowInfo>) };
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: `lparam` points to the caller's `Vec<WindowInfo>` for the
+            // duration of `EnumWindows`.
+            let out = unsafe { &mut *(lparam.0 as *mut Vec<WindowInfo>) };
 
-        // SAFETY: Pure read-only window property queries (ADR-008 compliant).
-        unsafe {
-            if !IsWindowVisible(hwnd).as_bool() {
-                return BOOL(1);
-            }
-            let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-            if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
-                return BOOL(1);
+            // SAFETY: Pure read-only window property queries (ADR-008 compliant).
+            unsafe {
+                if !IsWindowVisible(hwnd).as_bool() {
+                    return BOOL(1);
+                }
+                let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+                if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+                    return BOOL(1);
+                }
+
+                let clamped_len =
+                    clamp_window_text_len(GetWindowTextLengthW(hwnd), MAX_WINDOW_TITLE_CHARS);
+                if clamped_len == 0 {
+                    return BOOL(1);
+                }
+                let mut title_buf = vec![0u16; clamped_len + 1];
+                let copied = GetWindowTextW(hwnd, &mut title_buf);
+                if copied <= 0 {
+                    return BOOL(1);
+                }
+                let copied_len = (copied as usize).min(title_buf.len());
+                let title = String::from_utf16_lossy(&title_buf[..copied_len]);
+                if title.trim().is_empty() {
+                    return BOOL(1);
+                }
+
+                let mut class_buf = [0u16; 256];
+                let class_len = GetClassNameW(hwnd, &mut class_buf);
+                let class_name = if class_len > 0 {
+                    let len = (class_len as usize).min(class_buf.len());
+                    String::from_utf16_lossy(&class_buf[..len])
+                } else {
+                    String::new()
+                };
+
+                // Skip standard Windows desktop shell surfaces.
+                if matches!(
+                    class_name.as_str(),
+                    "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+                ) {
+                    return BOOL(1);
+                }
+
+                let mut rect = RECT::default();
+                let _ = GetWindowRect(hwnd, &mut rect);
+                let width = rect.right.saturating_sub(rect.left);
+                let height = rect.bottom.saturating_sub(rect.top);
+                if width <= 0 || height <= 0 {
+                    return BOOL(1);
+                }
+
+                let mut pid: u32 = 0;
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                if pid == 0 {
+                    return BOOL(1);
+                }
+
+                out.push(WindowInfo {
+                    hwnd: hwnd.0 as isize,
+                    pid,
+                    title,
+                    class_name,
+                    visible: true,
+                    rect: (rect.left, rect.top, width, height),
+                });
             }
 
-            let title_len = GetWindowTextLengthW(hwnd);
-            if title_len <= 0 {
-                return BOOL(1);
-            }
-            let mut title_buf = vec![0u16; (title_len as usize) + 1];
-            let copied = GetWindowTextW(hwnd, &mut title_buf);
-            if copied <= 0 {
-                return BOOL(1);
-            }
-            let title = String::from_utf16_lossy(&title_buf[..copied as usize]);
-            if title.trim().is_empty() {
-                return BOOL(1);
-            }
-
-            let mut class_buf = [0u16; 256];
-            let class_len = GetClassNameW(hwnd, &mut class_buf);
-            let class_name = if class_len > 0 {
-                String::from_utf16_lossy(&class_buf[..class_len as usize])
-            } else {
-                String::new()
-            };
-
-            // Skip standard Windows desktop shell surfaces.
-            if matches!(
-                class_name.as_str(),
-                "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
-            ) {
-                return BOOL(1);
-            }
-
-            let mut rect = RECT::default();
-            let _ = GetWindowRect(hwnd, &mut rect);
-            let width = rect.right.saturating_sub(rect.left);
-            let height = rect.bottom.saturating_sub(rect.top);
-            if width <= 0 || height <= 0 {
-                return BOOL(1);
-            }
-
-            let mut pid: u32 = 0;
-            GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            if pid == 0 {
-                return BOOL(1);
-            }
-
-            out.push(WindowInfo {
-                hwnd: hwnd.0 as isize,
-                pid,
-                title,
-                class_name,
-                visible: true,
-                rect: (rect.left, rect.top, width, height),
-            });
-        }
-
-        BOOL(1)
+            BOOL(1)
+        }))
+        .unwrap_or(BOOL(1))
     }
 
     fn utf16_nul_to_string(buf: &[u16]) -> String {

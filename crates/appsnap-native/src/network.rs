@@ -43,13 +43,8 @@ pub fn filter_sockets(
     out.sort_by(|a, b| {
         let a_rank = socket_sort_rank(a);
         let b_rank = socket_sort_rank(b);
-        (a_rank, &a.proto, &a.local, &a.remote, a.pid).cmp(&(
-            b_rank,
-            &b.proto,
-            &b.local,
-            &b.remote,
-            b.pid,
-        ))
+        (a_rank, &a.proto, &a.local, &a.remote, a.pid)
+            .cmp(&(b_rank, &b.proto, &b.local, &b.remote, b.pid))
     });
 
     if out.len() > MAX_NETWORK_ENTRIES {
@@ -96,6 +91,41 @@ pub fn collect_all_sockets_filtered() -> Result<Vec<SocketEntry>, CollectorError
     let denied = denied_process_pids();
     let raw = platform::query_all_sockets()?;
     Ok(filter_sockets(raw, None, &denied))
+}
+
+/// Merges independent IPv4/IPv6 TCP & UDP socket table query results, degrading
+/// IPv6 failures gracefully when IPv4 succeeds (and vice versa).
+///
+/// Only returns an error when every protocol table query fails.
+pub fn merge_socket_query_results(
+    tcp4: Result<Vec<SocketEntry>, CollectorError>,
+    udp4: Result<Vec<SocketEntry>, CollectorError>,
+    tcp6: Result<Vec<SocketEntry>, CollectorError>,
+    udp6: Result<Vec<SocketEntry>, CollectorError>,
+) -> Result<Vec<SocketEntry>, CollectorError> {
+    let mut out = Vec::new();
+    let mut any_ok = false;
+    let mut first_err: Option<CollectorError> = None;
+
+    for res in [tcp4, udp4, tcp6, udp6] {
+        match res {
+            Ok(entries) => {
+                any_ok = true;
+                out.extend(entries);
+            }
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+    }
+
+    if any_ok {
+        Ok(out)
+    } else {
+        Err(first_err.unwrap_or_else(|| CollectorError::Other("socket query failed".to_string())))
+    }
 }
 
 #[cfg(windows)]
@@ -146,12 +176,15 @@ mod platform {
     const MAX_TABLE_BYTES: usize = 32 * 1024 * 1024;
 
     pub(super) fn query_all_sockets() -> Result<Vec<SocketEntry>, CollectorError> {
-        let mut out = Vec::new();
-        query_tcp4(&mut out)?;
-        query_tcp6(&mut out)?;
-        query_udp4(&mut out)?;
-        query_udp6(&mut out)?;
-        Ok(out)
+        let mut tcp4_out = Vec::new();
+        let tcp4 = query_tcp4(&mut tcp4_out).map(|()| tcp4_out);
+        let mut udp4_out = Vec::new();
+        let udp4 = query_udp4(&mut udp4_out).map(|()| udp4_out);
+        let mut tcp6_out = Vec::new();
+        let tcp6 = query_tcp6(&mut tcp6_out).map(|()| tcp6_out);
+        let mut udp6_out = Vec::new();
+        let udp6 = query_udp6(&mut udp6_out).map(|()| udp6_out);
+        merge_socket_query_results(tcp4, udp4, tcp6, udp6)
     }
 
     fn fetch_table_bytes<F>(mut call: F, label: &str) -> Result<Vec<u64>, CollectorError>
@@ -195,7 +228,14 @@ mod platform {
     fn query_tcp4(out: &mut Vec<SocketEntry>) -> Result<(), CollectorError> {
         let buf = fetch_table_bytes(
             |ptr, size| unsafe {
-                GetExtendedTcpTable(ptr, size, false, u32::from(AF_INET.0), TCP_TABLE_OWNER_PID_ALL, 0)
+                GetExtendedTcpTable(
+                    ptr,
+                    size,
+                    false,
+                    u32::from(AF_INET.0),
+                    TCP_TABLE_OWNER_PID_ALL,
+                    0,
+                )
             },
             "GetExtendedTcpTable(AF_INET)",
         )?;
@@ -298,7 +338,14 @@ mod platform {
     fn query_udp4(out: &mut Vec<SocketEntry>) -> Result<(), CollectorError> {
         let buf = fetch_table_bytes(
             |ptr, size| unsafe {
-                GetExtendedUdpTable(ptr, size, false, u32::from(AF_INET.0), UDP_TABLE_OWNER_PID, 0)
+                GetExtendedUdpTable(
+                    ptr,
+                    size,
+                    false,
+                    u32::from(AF_INET.0),
+                    UDP_TABLE_OWNER_PID,
+                    0,
+                )
             },
             "GetExtendedUdpTable(AF_INET)",
         )?;
@@ -339,7 +386,14 @@ mod platform {
     fn query_udp6(out: &mut Vec<SocketEntry>) -> Result<(), CollectorError> {
         let buf = fetch_table_bytes(
             |ptr, size| unsafe {
-                GetExtendedUdpTable(ptr, size, false, u32::from(AF_INET6.0), UDP_TABLE_OWNER_PID, 0)
+                GetExtendedUdpTable(
+                    ptr,
+                    size,
+                    false,
+                    u32::from(AF_INET6.0),
+                    UDP_TABLE_OWNER_PID,
+                    0,
+                )
             },
             "GetExtendedUdpTable(AF_INET6)",
         )?;

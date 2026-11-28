@@ -5,6 +5,8 @@
 //! Walks the control tree off the calling thread with an explicit timeout and
 //! hard node/depth caps (`MAX_UI_NODES`).
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use appsnap_core::{CollectorError, MAX_UI_NODES, UiNode, UiSection};
 
 /// Maximum control-tree nesting depth walked by the UIA collector.
@@ -12,6 +14,49 @@ pub const MAX_UIA_DEPTH: u16 = 24;
 /// Hard ceiling on raw UIA elements visited (including skipped wrappers) so a
 /// huge or cyclic provider cannot spin indefinitely.
 pub const MAX_UIA_VISITED: usize = 8_000;
+/// Maximum concurrent UIA worker threads allowed in flight at once (bounds
+/// detached threads if a hung UIA provider repeatedly times out in long-lived
+/// `appsnap mcp` sessions).
+pub const MAX_CONCURRENT_UIA_WORKERS: usize = 4;
+
+static ACTIVE_UIA_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Returns the current number of active (including timed-out, not-yet-exited)
+/// UIA worker threads.
+#[must_use]
+pub fn active_uia_worker_count() -> usize {
+    ACTIVE_UIA_WORKERS.load(Ordering::Acquire)
+}
+
+/// RAII slot guard bounding concurrent UIA worker threads.
+#[derive(Debug)]
+pub struct UiaWorkerSlot<'a> {
+    counter: &'a AtomicUsize,
+}
+
+impl Drop for UiaWorkerSlot<'_> {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Attempts to acquire a worker slot up to `limit` using an atomic CAS loop.
+#[must_use]
+pub fn try_acquire_worker_slot(counter: &AtomicUsize, limit: usize) -> Option<UiaWorkerSlot<'_>> {
+    let mut current = counter.load(Ordering::Acquire);
+    while current < limit {
+        match counter.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return Some(UiaWorkerSlot { counter }),
+            Err(observed) => current = observed,
+        }
+    }
+    None
+}
 
 /// Result of a background UIA window tree capture.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -99,8 +144,10 @@ pub fn is_empty_layout_wrapper(
     value: Option<&str>,
     states: &[String],
 ) -> bool {
-    matches!(role, "pane" | "group" | "custom" | "scrollbar" | "separator")
-        && name.trim().is_empty()
+    matches!(
+        role,
+        "pane" | "group" | "custom" | "scrollbar" | "separator"
+    ) && name.trim().is_empty()
         && value.is_none()
         && states.is_empty()
 }
@@ -184,11 +231,19 @@ mod platform {
     ) -> Result<UiaCapture, CollectorError> {
         let effective_timeout_ms = timeout_ms.max(250);
         let timeout = Duration::from_millis(effective_timeout_ms);
+        let Some(slot) = try_acquire_worker_slot(&ACTIVE_UIA_WORKERS, MAX_CONCURRENT_UIA_WORKERS)
+        else {
+            return Err(CollectorError::Timeout {
+                collector: "native-uia".to_string(),
+                timeout_ms: effective_timeout_ms,
+            });
+        };
         let (tx, rx) = mpsc::channel();
 
         thread::Builder::new()
             .name("appsnap-uia".to_string())
             .spawn(move || {
+                let _slot = slot;
                 let deadline = Instant::now() + timeout;
                 let res = walk_window_on_thread(hwnd, deadline);
                 let _ = tx.send(res);
@@ -289,35 +344,31 @@ mod platform {
                 let role = map_control_type_id(control_type);
                 let (value, states, is_focused) = read_element_state(&current);
 
-                let next_depth = if is_empty_layout_wrapper(
-                    role,
-                    trimmed_name,
-                    value.as_deref(),
-                    &states,
-                ) {
-                    depth
-                } else {
-                    state.total_emitted_or_counted += 1;
-                    if state.nodes.len() < MAX_UI_NODES {
-                        let id = format!("e{}", state.nodes.len() + 1);
-                        if is_focused && state.focus_ref.is_none() {
-                            state.focus_ref = Some(id.clone());
-                        }
-                        let bounds = read_bounds(&current);
-                        state.nodes.push(UiNode {
-                            id,
-                            role: role.to_string(),
-                            name: trimmed_name.to_string(),
-                            value,
-                            states,
-                            depth,
-                            bounds,
-                        });
+                let next_depth =
+                    if is_empty_layout_wrapper(role, trimmed_name, value.as_deref(), &states) {
+                        depth
                     } else {
-                        state.truncated = true;
-                    }
-                    depth.saturating_add(1)
-                };
+                        state.total_emitted_or_counted += 1;
+                        if state.nodes.len() < MAX_UI_NODES {
+                            let id = format!("e{}", state.nodes.len() + 1);
+                            if is_focused && state.focus_ref.is_none() {
+                                state.focus_ref = Some(id.clone());
+                            }
+                            let bounds = read_bounds(&current);
+                            state.nodes.push(UiNode {
+                                id,
+                                role: role.to_string(),
+                                name: trimmed_name.to_string(),
+                                value,
+                                states,
+                                depth,
+                                bounds,
+                            });
+                        } else {
+                            state.truncated = true;
+                        }
+                        depth.saturating_add(1)
+                    };
 
                 if state.nodes.len() < MAX_UI_NODES && state.visited < MAX_UIA_VISITED {
                     walk_children(walker, &current, next_depth, state);

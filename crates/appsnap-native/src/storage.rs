@@ -193,7 +193,10 @@ fn inspect_single_file(
     let size = meta.len();
 
     let looks_sqlite_ext = matches!(
-        path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref(),
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
         Some("db" | "sqlite" | "sqlite3" | "sdb")
     );
 
