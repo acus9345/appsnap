@@ -84,8 +84,16 @@ pub fn diff_snapshots(old: &Snapshot, new: &Snapshot, sections: SectionMask) -> 
         diff_logs(&old.logs.entries, &new.logs.entries, &mut diff.logs);
     }
     if sections.network {
-        diff_requests(&old.network.requests, &new.network.requests, &mut diff.network);
-        diff_sockets(&old.network.sockets, &new.network.sockets, &mut diff.network);
+        diff_requests(
+            &old.network.requests,
+            &new.network.requests,
+            &mut diff.network,
+        );
+        diff_sockets(
+            &old.network.sockets,
+            &new.network.sockets,
+            &mut diff.network,
+        );
     }
     if sections.storage {
         diff_storage(&old.storage.items, &new.storage.items, &mut diff.storage);
@@ -101,8 +109,18 @@ fn diff_meta(old: &Snapshot, new: &Snapshot, out: &mut Vec<DiffLine>) {
             text: format!("kind: {} -> {}", old.target.kind, new.target.kind),
         });
     }
-    diff_opt_field("url", old.target.url.as_deref(), new.target.url.as_deref(), out);
-    diff_opt_field("title", old.target.title.as_deref(), new.target.title.as_deref(), out);
+    diff_opt_field(
+        "url",
+        old.target.url.as_deref(),
+        new.target.url.as_deref(),
+        out,
+    );
+    diff_opt_field(
+        "title",
+        old.target.title.as_deref(),
+        new.target.title.as_deref(),
+        out,
+    );
     diff_opt_field(
         "focus",
         old.target.focus_ref.as_deref(),
@@ -170,20 +188,14 @@ fn diff_ui(old_nodes: &[UiNode], new_nodes: &[UiNode], out: &mut Vec<DiffLine>) 
         .iter()
         .map(|n| (ui_node_key(n, &mut old_seen), n))
         .collect();
-    let old_map: HashMap<&str, &UiNode> = old_keyed
-        .iter()
-        .map(|(k, n)| (k.as_str(), *n))
-        .collect();
+    let old_map: HashMap<&str, &UiNode> = old_keyed.iter().map(|(k, n)| (k.as_str(), *n)).collect();
 
     let mut new_seen = HashMap::new();
     let new_keyed: Vec<(String, &UiNode)> = new_nodes
         .iter()
         .map(|n| (ui_node_key(n, &mut new_seen), n))
         .collect();
-    let new_map: HashMap<&str, &UiNode> = new_keyed
-        .iter()
-        .map(|(k, n)| (k.as_str(), *n))
-        .collect();
+    let new_map: HashMap<&str, &UiNode> = new_keyed.iter().map(|(k, n)| (k.as_str(), *n)).collect();
 
     for (key, old_node) in &old_keyed {
         if !new_map.contains_key(key.as_str()) {
@@ -341,10 +353,8 @@ fn socket_key(sock: &SocketEntry) -> (String, String, Option<String>) {
 }
 
 fn diff_sockets(old_socks: &[SocketEntry], new_socks: &[SocketEntry], out: &mut Vec<DiffLine>) {
-    let old_map: BTreeMap<_, &SocketEntry> =
-        old_socks.iter().map(|s| (socket_key(s), s)).collect();
-    let new_map: BTreeMap<_, &SocketEntry> =
-        new_socks.iter().map(|s| (socket_key(s), s)).collect();
+    let old_map: BTreeMap<_, &SocketEntry> = old_socks.iter().map(|s| (socket_key(s), s)).collect();
+    let new_map: BTreeMap<_, &SocketEntry> = new_socks.iter().map(|s| (socket_key(s), s)).collect();
 
     for (key, old_sock) in &old_map {
         if !new_map.contains_key(key) {
@@ -376,8 +386,33 @@ fn diff_sockets(old_socks: &[SocketEntry], new_socks: &[SocketEntry], out: &mut 
     }
 }
 
-fn storage_key(item: &StorageItem) -> (StorageKind, Option<String>, String) {
-    (item.kind, item.scope.clone(), item.key.clone())
+fn storage_key(
+    item: &StorageItem,
+) -> (
+    StorageKind,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    String,
+) {
+    let mut domain = None;
+    let mut path = None;
+    if item.kind == StorageKind::Cookie {
+        for flag in &item.flags {
+            if let Some(d) = flag.strip_prefix("domain=") {
+                domain = Some(d.to_string());
+            } else if let Some(p) = flag.strip_prefix("path=") {
+                path = Some(p.to_string());
+            }
+        }
+    }
+    (
+        item.kind,
+        item.scope.clone(),
+        domain,
+        path,
+        item.key.clone(),
+    )
 }
 
 fn diff_storage(old_items: &[StorageItem], new_items: &[StorageItem], out: &mut Vec<DiffLine>) {

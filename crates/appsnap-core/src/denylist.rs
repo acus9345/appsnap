@@ -9,10 +9,8 @@ use crate::collector::CollectorError;
 use crate::model::{TargetDescriptor, TargetMeta};
 
 const DENIED_PROCESS_STEMS: &[&str] = &["sing-box", "singbox-watch", "proxy-tray"];
-const DENIED_PATH_PAIRS: &[(&str, &str)] = &[
-    ("tools", "sing-box"),
-    ("tools", "singbox-watch"),
-];
+const DENIED_TASK_NAMES: &[&str] = &["sing-box-tun", "singbox-apps-keepalive"];
+const DENIED_PATH_PAIRS: &[(&str, &str)] = &[("tools", "sing-box"), ("tools", "singbox-watch")];
 
 /// Returns `true` if `name` matches an ADR-006 denied process name (with or
 /// without `.exe`, bare name or full path, case-insensitive).
@@ -35,21 +33,10 @@ pub fn is_denied_process_name(name: &str) -> bool {
 /// `Tools\sing-box` or `Tools\singbox-watch` (case-insensitive, `/` or `\`).
 #[must_use]
 pub fn is_denied_path(path: &str) -> bool {
-    let trimmed = path.trim().trim_matches('"').trim_matches('\'');
-    if trimmed.is_empty() {
+    let segments = normalize_lexical_segments(path);
+    if segments.is_empty() {
         return false;
     }
-    let normalized = trimmed
-        .strip_prefix(r"\\?\")
-        .or_else(|| trimmed.strip_prefix("//?/"))
-        .unwrap_or(trimmed)
-        .replace('\\', "/");
-
-    let segments: Vec<String> = normalized
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_ascii_lowercase())
-        .collect();
 
     if let Some(last) = segments.last() {
         let stem = last.strip_suffix(".exe").unwrap_or(last);
@@ -69,8 +56,44 @@ pub fn is_denied_path(path: &str) -> bool {
     false
 }
 
+fn normalize_lexical_segments(path: &str) -> Vec<String> {
+    let trimmed = path.trim().trim_matches('"').trim_matches('\'');
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let normalized = trimmed
+        .strip_prefix(r"\\?\")
+        .or_else(|| trimmed.strip_prefix("//?/"))
+        .unwrap_or(trimmed)
+        .replace('\\', "/");
+
+    let mut segments: Vec<String> = Vec::new();
+    for raw in normalized.split('/') {
+        if raw.is_empty() || raw == "." {
+            continue;
+        }
+        let lower = raw.to_ascii_lowercase();
+        if lower == ".." {
+            let can_pop = segments.last().is_some_and(|top| {
+                top != ".."
+                    && !(top.len() == 2
+                        && top.as_bytes()[0].is_ascii_alphabetic()
+                        && top.as_bytes()[1] == b':')
+            });
+            if can_pop {
+                segments.pop();
+            } else if segments.is_empty() || segments.last().is_some_and(|top| top == "..") {
+                segments.push(lower);
+            }
+            continue;
+        }
+        segments.push(lower);
+    }
+    segments
+}
+
 /// Returns `true` if arbitrary text (e.g. a command line, window title, or
-/// target descriptor detail) references a denied executable or path.
+/// target descriptor detail) references a denied executable, path, or task.
 #[must_use]
 pub fn is_denied_text(text: &str) -> bool {
     if is_denied_process_name(text) || is_denied_path(text) {
@@ -86,10 +109,19 @@ pub fn is_denied_text(text: &str) -> bool {
         if is_denied_process_name(token) || is_denied_path(token) {
             return true;
         }
+        let task_base = token.rsplit('/').next().unwrap_or(token);
+        if DENIED_TASK_NAMES.contains(&task_base) {
+            return true;
+        }
     }
     for &(parent, child) in DENIED_PATH_PAIRS {
         let needle = format!("{parent}/{child}");
         if contains_path_phrase(&lower, &needle) {
+            return true;
+        }
+    }
+    for &task in DENIED_TASK_NAMES {
+        if contains_path_phrase(&lower, task) {
             return true;
         }
     }
@@ -114,7 +146,7 @@ fn contains_path_phrase(haystack: &str, needle: &str) -> bool {
         if before_ok && after_ok {
             return true;
         }
-        start = abs + 1;
+        start = abs + needle.len();
     }
     false
 }
@@ -136,11 +168,27 @@ pub fn check_process(name: Option<&str>, exe_path: Option<&str>) -> Result<(), C
                 reason: "path protected by ADR-006 proxy denylist".to_string(),
             });
         }
+        let path = Path::new(p);
+        if path.is_absolute() {
+            if let Some(resolved) = canonicalize_or_ancestor(&normalize_pathbuf(path)) {
+                let rendered = resolved.to_string_lossy();
+                if is_denied_path(&rendered) {
+                    return Err(CollectorError::DeniedTarget {
+                        target: p.to_string(),
+                        reason: "path protected by ADR-006 proxy denylist".to_string(),
+                    });
+                }
+            }
+        }
     }
     Ok(())
 }
 
 /// Checks a filesystem path (such as `--log` or `--storage-dir`) against ADR-006.
+///
+/// Relative paths are resolved against the current working directory and
+/// canonicalized (or resolved via their longest existing ancestor) so `.`, `..`,
+/// symlinks, and NTFS junctions cannot bypass the denylist.
 pub fn check_path(path: &Path) -> Result<(), CollectorError> {
     let rendered = path.to_string_lossy();
     if is_denied_path(&rendered) {
@@ -149,7 +197,94 @@ pub fn check_path(path: &Path) -> Result<(), CollectorError> {
             reason: "path protected by ADR-006 proxy denylist".to_string(),
         });
     }
+
+    let abs_path = if path.is_relative() {
+        match std::env::current_dir() {
+            Ok(cwd) => cwd.join(path),
+            Err(_) => path.to_path_buf(),
+        }
+    } else {
+        path.to_path_buf()
+    };
+    let lexical_abs = normalize_pathbuf(&abs_path);
+    if is_denied_path(&lexical_abs.to_string_lossy()) {
+        return Err(CollectorError::DeniedTarget {
+            target: rendered.into_owned(),
+            reason: "path protected by ADR-006 proxy denylist".to_string(),
+        });
+    }
+
+    if let Some(resolved) = canonicalize_or_ancestor(&lexical_abs) {
+        if is_denied_path(&resolved.to_string_lossy()) {
+            return Err(CollectorError::DeniedTarget {
+                target: rendered.into_owned(),
+                reason: "path protected by ADR-006 proxy denylist".to_string(),
+            });
+        }
+    }
+
+    if let Ok(link_target) = std::fs::read_link(&lexical_abs) {
+        let joined = if link_target.is_relative() {
+            match lexical_abs.parent() {
+                Some(p) => p.join(&link_target),
+                None => link_target,
+            }
+        } else {
+            link_target
+        };
+        let norm_target = normalize_pathbuf(&joined);
+        if is_denied_path(&norm_target.to_string_lossy()) {
+            return Err(CollectorError::DeniedTarget {
+                target: rendered.into_owned(),
+                reason: "symlink target protected by ADR-006 proxy denylist".to_string(),
+            });
+        }
+    }
+
     Ok(())
+}
+
+fn normalize_pathbuf(path: &Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut out = std::path::PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !matches!(
+                    out.components().next_back(),
+                    Some(Component::RootDir | Component::Prefix(_))
+                ) {
+                    out.push(comp);
+                }
+            }
+            _ => out.push(comp),
+        }
+    }
+    out
+}
+
+fn canonicalize_or_ancestor(path: &Path) -> Option<std::path::PathBuf> {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return Some(canon);
+    }
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = path;
+    while let Some(name) = cur.file_name() {
+        tail.push(name.to_os_string());
+        let parent = cur.parent()?;
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            let mut resolved = canon_parent;
+            for seg in tail.into_iter().rev() {
+                resolved.push(seg);
+            }
+            return Some(resolved);
+        }
+        cur = parent;
+    }
+    None
 }
 
 /// Checks all identifying fields of `TargetMeta` against ADR-006.

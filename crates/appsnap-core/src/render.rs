@@ -108,7 +108,12 @@ fn render_header(snapshot: &Snapshot, max_val: usize) -> String {
     if let Some(title) = snapshot.target.title.as_deref().filter(|s| !s.is_empty()) {
         meta_parts.push(format!("title=\"{}\"", sanitize_inline(title, max_val)));
     }
-    if let Some(focus) = snapshot.target.focus_ref.as_deref().filter(|s| !s.is_empty()) {
+    if let Some(focus) = snapshot
+        .target
+        .focus_ref
+        .as_deref()
+        .filter(|s| !s.is_empty())
+    {
         meta_parts.push(format!("focus={}", sanitize_inline(focus, 64)));
     }
     if let Some(mem) = snapshot.target.memory_bytes {
@@ -154,7 +159,9 @@ struct SectionItem {
 
 #[derive(Debug, Clone)]
 enum SectionHeaderKind {
-    Ui { total: usize },
+    Ui {
+        total: usize,
+    },
     Logs {
         total: usize,
         errors: usize,
@@ -219,9 +226,7 @@ impl SectionBlock {
                 warns,
             } => {
                 if *total > shown {
-                    format!(
-                        "[logs] ({shown} shown / {total} total, {errors} errors, {warns} warn)"
-                    )
+                    format!("[logs] ({shown} shown / {total} total, {errors} errors, {warns} warn)")
                 } else {
                     format!("[logs] ({shown} shown, {errors} errors, {warns} warn)")
                 }
@@ -260,11 +265,13 @@ impl SectionBlock {
 
     fn truncation_notice(&self) -> Option<String> {
         let omitted = self.omitted_count();
-        if omitted > 0 || self.collector_truncated {
+        if omitted > 0 {
             Some(format!(
                 "... (+{omitted} omitted; use --full or --section {})",
                 self.name
             ))
+        } else if self.collector_truncated {
+            Some("... (truncated at collector cap)".to_string())
         } else {
             None
         }
@@ -295,6 +302,7 @@ impl SectionBlock {
         )
         .chars()
         .count()
+        .max("... (truncated at collector cap)".chars().count())
             + 1;
         // Header length can change slightly as `shown` shrinks; use max of current and empty header.
         let header_reserve = self.render_header().chars().count().max(64);
@@ -445,11 +453,10 @@ fn build_section_blocks(snapshot: &Snapshot, opts: &RenderOptions) -> Vec<Sectio
             .filter(|r| r.is_failed_or_error())
             .count();
         let sockets_count = snapshot.network.effective_total_sockets();
-        let total_items =
-            snapshot.network.effective_total_requests() + snapshot.network.effective_total_sockets();
-        let mut items = Vec::with_capacity(
-            snapshot.network.requests.len() + snapshot.network.sockets.len(),
-        );
+        let total_items = snapshot.network.effective_total_requests()
+            + snapshot.network.effective_total_sockets();
+        let mut items =
+            Vec::with_capacity(snapshot.network.requests.len() + snapshot.network.sockets.len());
         for (i, req) in snapshot.network.requests.iter().enumerate() {
             let line = format_net_request(req, max_val);
             let priority = if req.is_failed_or_error() { 0 } else { 2 };
@@ -508,9 +515,9 @@ fn build_section_blocks(snapshot: &Snapshot, opts: &RenderOptions) -> Vec<Sectio
                     StorageKind::LocalStorage
                     | StorageKind::SessionStorage
                     | StorageKind::Cookie => 0,
-                    StorageKind::IndexedDb | StorageKind::SqliteTable | StorageKind::CacheStorage => {
-                        1
-                    }
+                    StorageKind::IndexedDb
+                    | StorageKind::SqliteTable
+                    | StorageKind::CacheStorage => 1,
                     StorageKind::File | StorageKind::Env => 2,
                 };
                 let chars = line.chars().count();
@@ -543,7 +550,10 @@ fn allocate_section_budgets(blocks: &[SectionBlock], available: usize) -> Vec<us
     if n == 0 {
         return Vec::new();
     }
-    let needs: Vec<usize> = blocks.iter().map(SectionBlock::full_rendered_chars).collect();
+    let needs: Vec<usize> = blocks
+        .iter()
+        .map(SectionBlock::full_rendered_chars)
+        .collect();
     let mut alloc = vec![0usize; n];
     let mut remaining = available;
 
@@ -752,7 +762,7 @@ pub(crate) fn format_storage_item(item: &StorageItem, max_val: usize) -> String 
 
 fn format_value_token(value: &str, max_val: usize) -> String {
     let clean = sanitize_inline(value, max_val);
-    if clean.starts_with("<REDACTED") && clean.ends_with('>') {
+    if crate::redact::is_exact_redacted_sentinel(&clean) {
         clean
     } else {
         format!("\"{clean}\"")

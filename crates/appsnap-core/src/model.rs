@@ -28,7 +28,9 @@ pub const MAX_VALUE_RENDER_CHARS: usize = 256;
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
 /// Runtime collector source kind for a captured target.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, Default,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum TargetKind {
     Cdp,
@@ -202,7 +204,9 @@ impl UiSection {
     /// Total UI nodes reported by the collector before any cap/truncation.
     #[must_use]
     pub fn effective_total(&self) -> usize {
-        self.total_count.unwrap_or(self.nodes.len()).max(self.nodes.len())
+        self.total_count
+            .unwrap_or(self.nodes.len())
+            .max(self.nodes.len())
     }
 }
 
@@ -241,7 +245,9 @@ impl UiNode {
             return true;
         }
         let lower_name = self.name.to_ascii_lowercase();
-        lower_name.contains("error") || lower_name.contains("failed") || lower_name.contains("exception")
+        lower_name.contains("error")
+            || lower_name.contains("failed")
+            || lower_name.contains("exception")
     }
 
     /// Returns `true` for key structural or interactive nodes (medium priority).
@@ -266,10 +272,12 @@ impl UiNode {
                 | "navigation"
                 | "tab"
                 | "menuitem"
-        ) || self
-            .states
-            .iter()
-            .any(|s| matches!(s.to_ascii_lowercase().as_str(), "current" | "selected" | "checked"))
+        ) || self.states.iter().any(|s| {
+            matches!(
+                s.to_ascii_lowercase().as_str(),
+                "current" | "selected" | "checked"
+            )
+        })
     }
 }
 
@@ -322,7 +330,9 @@ pub struct LogsSection {
 impl LogsSection {
     #[must_use]
     pub fn effective_total(&self) -> usize {
-        self.total_count.unwrap_or(self.entries.len()).max(self.entries.len())
+        self.total_count
+            .unwrap_or(self.entries.len())
+            .max(self.entries.len())
     }
 }
 
@@ -476,7 +486,9 @@ pub struct StorageSection {
 impl StorageSection {
     #[must_use]
     pub fn effective_total(&self) -> usize {
-        self.total_count.unwrap_or(self.items.len()).max(self.items.len())
+        self.total_count
+            .unwrap_or(self.items.len())
+            .max(self.items.len())
     }
 }
 

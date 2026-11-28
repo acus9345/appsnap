@@ -4,12 +4,13 @@ use std::sync::Arc;
 
 use appsnap_core::{
     CaptureOptions, Collector, CollectorError, DiffKind, FixedClock, GcPolicy, LogEntry, LogLevel,
-    MAX_LOG_ENTRIES, MAX_UI_NODES, NetRequest, RenderOptions, SCHEMA_VERSION, SectionMask,
-    Snapshot, SnapshotStore, SocketEntry, StorageItem, StorageKind, TargetDescriptor, TargetKind,
-    TargetMeta, UiNode, check_path, check_process, check_target_descriptor, check_target_meta,
-    diff_snapshots, diff_text_lines, filter_targets, is_denied_path, is_denied_process_name,
-    is_sensitive_header, is_sensitive_key, redact_key_value, redact_snapshot, redact_text,
-    redact_url, render_diff, render_json, render_text, run_collectors, slugify,
+    MAX_FRAME_BYTES, MAX_LOG_ENTRIES, MAX_UI_NODES, NetRequest, RenderOptions, SCHEMA_VERSION,
+    SectionMask, Snapshot, SnapshotStore, SocketEntry, StorageItem, StorageKind, StoreError,
+    TargetDescriptor, TargetKind, TargetMeta, UiNode, check_path, check_process,
+    check_target_descriptor, check_target_meta, diff_snapshots, diff_text_lines, filter_targets,
+    is_denied_path, is_denied_process_name, is_denied_text, is_sensitive_header, is_sensitive_key,
+    redact_key_value, redact_snapshot, redact_text, redact_url, render_diff, render_json,
+    render_text, run_collectors, slugify,
 };
 use chrono::{DateTime, Duration, Utc};
 use tempfile::TempDir;
@@ -264,9 +265,10 @@ fn denylist_filters_targets_and_blocks_target_meta() {
     ));
 
     bad_meta.exe = None;
-    bad_meta
-        .extra
-        .insert("cmdline".into(), r"C:\Users\User\Tools\singbox-watch\run.exe".into());
+    bad_meta.extra.insert(
+        "cmdline".into(),
+        r"C:\Users\User\Tools\singbox-watch\run.exe".into(),
+    );
     assert!(matches!(
         check_target_meta(&bad_meta),
         Err(CollectorError::DeniedTarget { .. })
@@ -350,18 +352,26 @@ fn redact_snapshot_scrubs_all_sections_including_headers_and_password_inputs() {
     snap.network.requests[0]
         .headers
         .insert("Content-Type".into(), "application/json".into());
-    snap.network.requests[0].body_preview =
-        Some(r#"{"password":"topsecret","order":99}"#.into());
+    snap.network.requests[0].body_preview = Some(r#"{"password":"topsecret","order":99}"#.into());
 
     redact_snapshot(&mut snap);
     assert!(snap.redacted);
-    assert_eq!(snap.ui.nodes.last().unwrap().value.as_deref(), Some("<REDACTED>"));
     assert_eq!(
-        snap.network.requests[0].headers.get("Authorization").map(String::as_str),
+        snap.ui.nodes.last().unwrap().value.as_deref(),
+        Some("<REDACTED>")
+    );
+    assert_eq!(
+        snap.network.requests[0]
+            .headers
+            .get("Authorization")
+            .map(String::as_str),
         Some("<REDACTED:bearer>")
     );
     assert_eq!(
-        snap.network.requests[0].headers.get("Content-Type").map(String::as_str),
+        snap.network.requests[0]
+            .headers
+            .get("Content-Type")
+            .map(String::as_str),
         Some("application/json")
     );
     let body = snap.network.requests[0].body_preview.as_deref().unwrap();
@@ -389,7 +399,9 @@ fn render_text_matches_spec_format_and_no_redact_warning() {
     assert!(text.contains("FAIL 502 GET  /api/orders/99 112ms 248B err=\"Bad Gateway\""));
     assert!(text.contains("sock LISTEN      127.0.0.1:3000"));
     assert!(text.contains("ls  auth_token = <REDACTED:jwt>"));
-    assert!(text.contains("ck  session_id = <REDACTED> (HttpOnly, SameSite=Lax, domain=localhost)"));
+    assert!(
+        text.contains("ck  session_id = <REDACTED> (HttpOnly, SameSite=Lax, domain=localhost)")
+    );
     assert!(text.contains("idb acme-cache: orders(128), products(42)"));
     assert!(!text.contains("[WARNING: redaction disabled]"));
 
@@ -512,12 +524,36 @@ fn diff_engine_emits_unchanged_and_structured_deltas() {
 
     let diff = diff_snapshots(&old, &changed, SectionMask::all());
     assert!(!diff.is_unchanged());
-    assert!(diff.ui.iter().any(|l| l.kind == DiffKind::Changed && l.text.contains("ORD-100")));
-    assert!(diff.ui.iter().any(|l| l.kind == DiffKind::Removed && l.text.contains("e7 alert")));
-    assert!(diff.ui.iter().any(|l| l.kind == DiffKind::Added && l.text.contains("e8 status")));
-    assert!(diff.logs.iter().any(|l| l.kind == DiffKind::Added && l.text.contains("Order #99 loaded")));
-    assert!(diff.network.iter().any(|l| l.kind == DiffKind::Changed && l.text.contains("CLOSE_WAIT")));
-    assert!(diff.storage.iter().any(|l| l.kind == DiffKind::Changed && l.text.contains("light")));
+    assert!(
+        diff.ui
+            .iter()
+            .any(|l| l.kind == DiffKind::Changed && l.text.contains("ORD-100"))
+    );
+    assert!(
+        diff.ui
+            .iter()
+            .any(|l| l.kind == DiffKind::Removed && l.text.contains("e7 alert"))
+    );
+    assert!(
+        diff.ui
+            .iter()
+            .any(|l| l.kind == DiffKind::Added && l.text.contains("e8 status"))
+    );
+    assert!(
+        diff.logs
+            .iter()
+            .any(|l| l.kind == DiffKind::Added && l.text.contains("Order #99 loaded"))
+    );
+    assert!(
+        diff.network
+            .iter()
+            .any(|l| l.kind == DiffKind::Changed && l.text.contains("CLOSE_WAIT"))
+    );
+    assert!(
+        diff.storage
+            .iter()
+            .any(|l| l.kind == DiffKind::Changed && l.text.contains("light"))
+    );
 
     let rendered = render_diff(&diff, None);
     assert!(rendered.contains("[meta]"));
@@ -773,4 +809,276 @@ fn partial_collector_failure_records_warning_and_tiny_budget_is_bounded() {
         );
         assert!(out.chars().count() <= budget, "budget {budget} exceeded");
     }
+}
+
+#[test]
+fn p0_redactor_fixes_authorization_quoted_kv_sentinels_label_scope_and_cookies() {
+    // P0 #1: Narrow `author` exemption so `authorization*` keys redact, while exact author words stay clear.
+    for sensitive in [
+        "authorization",
+        "authorized",
+        "authorization_code",
+        "x_authorization",
+        "proxy_authorization",
+        "PHPSESSID",
+        "connect.sid",
+        "csrf_token",
+        "X-XSRF-TOKEN",
+        "sess_id",
+    ] {
+        assert!(
+            is_sensitive_key(sensitive),
+            "expected sensitive: {sensitive}"
+        );
+    }
+    for benign in [
+        "author",
+        "authors",
+        "authored",
+        "authoring",
+        "authorship",
+        "author_name",
+        "sidebar",
+        "inside",
+        "assessment",
+    ] {
+        assert!(!is_sensitive_key(benign), "false positive key: {benign}");
+    }
+
+    // P0 #1: Quoted key=value assignments and <REDACTED> prefix spoofing.
+    let quoted_and_spoofed = concat!(
+        "password=\"hunter2\" api_key='secret value' auth_token=\"opaque token\" ",
+        "note=\"Bearer supersecretvalue12345\" ",
+        "spoof1=<REDACTED>sk-proj-1234567890abcdefghijklmnop ",
+        "spoof2=\"<REDACTED> sk-proj-9999999999abcdefghijklmnop\" ",
+        "already=<REDACTED:jwt>"
+    );
+    let scrubbed = redact_text(quoted_and_spoofed);
+    assert!(!scrubbed.contains("hunter2"), "leaked password: {scrubbed}");
+    assert!(
+        !scrubbed.contains("secret value"),
+        "leaked api_key: {scrubbed}"
+    );
+    assert!(
+        !scrubbed.contains("opaque token"),
+        "leaked auth_token: {scrubbed}"
+    );
+    assert!(
+        !scrubbed.contains("supersecretvalue12345"),
+        "leaked bearer: {scrubbed}"
+    );
+    assert!(
+        !scrubbed.contains("sk-proj-1234567890"),
+        "spoof1 bypassed: {scrubbed}"
+    );
+    assert!(
+        !scrubbed.contains("sk-proj-9999999999"),
+        "spoof2 bypassed: {scrubbed}"
+    );
+    assert!(scrubbed.contains("password=\"<REDACTED>\""), "{scrubbed}");
+    assert!(scrubbed.contains("api_key='<REDACTED>'"), "{scrubbed}");
+    assert!(scrubbed.contains("already=<REDACTED:jwt>"), "{scrubbed}");
+
+    // `redact_key_value` must not skip `<REDACTED> secret <end>` spoofs.
+    let kv_spoof = redact_key_value(
+        "note",
+        "<REDACTED> sk-proj-1234567890abcdefghijklmnop <end>",
+    );
+    assert!(
+        !kv_spoof.contains("sk-proj-"),
+        "kv spoof leaked: {kv_spoof}"
+    );
+    assert_eq!(
+        redact_key_value("note", "<REDACTED:api_key>"),
+        "<REDACTED:api_key>"
+    );
+
+    // P0 #2: `target.label`, `StorageItem.scope`, and all `StorageKind::Cookie` values redact.
+    let mut snap = sample_snapshot();
+    snap.target.label = "https://admin:hunter2@app.local/login?token=secret999".into();
+    snap.storage.items.push(StorageItem {
+        kind: StorageKind::LocalStorage,
+        scope: Some("https://user:pass99@app.local:8443".into()),
+        key: "theme_pref".into(),
+        value: "compact".into(),
+        flags: vec![],
+    });
+    snap.storage.items.push(StorageItem {
+        kind: StorageKind::Cookie,
+        scope: Some("https://user:cookiepass@app.local".into()),
+        key: "locale".into(),
+        value: "en-US".into(),
+        flags: vec!["HttpOnly".into(), "domain=app.local".into()],
+    });
+    snap.storage.items.push(StorageItem {
+        kind: StorageKind::Cookie,
+        scope: None,
+        key: "prefs".into(),
+        value: "opaque-cookie-val".into(),
+        flags: vec!["domain=app.local".into()],
+    });
+
+    redact_snapshot(&mut snap);
+    assert!(!snap.target.label.contains("hunter2"));
+    assert!(!snap.target.label.contains("secret999"));
+    assert!(snap.target.label.contains("<REDACTED>"));
+    for item in &snap.storage.items {
+        if let Some(scope) = &item.scope {
+            assert!(!scope.contains("pass99"), "scope leaked: {scope}");
+            assert!(!scope.contains("cookiepass"), "scope leaked: {scope}");
+        }
+        if item.kind == StorageKind::Cookie {
+            assert_eq!(
+                item.value, "<REDACTED>",
+                "cookie `{}` was not redacted",
+                item.key
+            );
+        }
+    }
+}
+
+#[test]
+fn p0_denylist_handles_dot_dotdot_and_scheduled_task_names() {
+    for path in [
+        r"C:\Users\User\Tools\.\sing-box\config.json",
+        r"C:\Users\User\Tools\foo\..\sing-box\config.json",
+        r"Tools\foo\..\singbox-watch\watch.log",
+        r"C:\safe\..\Tools\sing-box\.\tun.json",
+    ] {
+        assert!(is_denied_path(path), "expected denied path: {path}");
+        assert!(
+            check_path(&PathBuf::from(path)).is_err(),
+            "check_path allowed: {path}"
+        );
+        assert!(is_denied_text(path), "is_denied_text allowed: {path}");
+    }
+
+    // Traversal *out* of Tools\sing-box into another dir should not false-positive.
+    assert!(!is_denied_path(
+        r"C:\Users\User\Tools\sing-box\..\other\notes.txt"
+    ));
+
+    // ADR-006 scheduled task names in `is_denied_text`.
+    for cmd in [
+        "sing-box-tun",
+        "singbox-apps-keepalive",
+        "schtasks /query /tn sing-box-tun",
+        r#"schtasks /run /tn "singbox-apps-keepalive""#,
+    ] {
+        assert!(is_denied_text(cmd), "expected denied task text: {cmd}");
+    }
+}
+
+#[test]
+fn p1_p2_store_gc_overflow_and_load_snapshot_size_cap() {
+    let tmp = TempDir::new().expect("tempdir");
+    let t0 = DateTime::parse_from_rfc3339("2026-11-28T00:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let store = SnapshotStore::with_clock(tmp.path().to_path_buf(), Arc::new(FixedClock(t0)))
+        .with_auto_gc(None);
+
+    let mut snap = sample_snapshot();
+    redact_snapshot(&mut snap);
+    let txt = render_text(&snap, &RenderOptions::default());
+    let saved = store.save(&snap, &txt).expect("save");
+
+    // Huge `max_age_days` must neither panic nor wipe snapshots.
+    for huge_days in [u64::MAX, i64::MAX as u64, 1_000_000_000_000] {
+        let report = store
+            .gc(GcPolicy {
+                max_age_days: huge_days,
+                max_bytes: 200 * 1024 * 1024,
+            })
+            .expect("gc with huge max_age_days");
+        assert_eq!(report.removed_snapshots, 0);
+        assert_eq!(report.remaining_snapshots, 1);
+        assert!(saved.json_path.exists());
+    }
+
+    // `load_snapshot` must reject files exceeding MAX_FRAME_BYTES.
+    let oversized_path = tmp.path().join("oversized.json");
+    let oversized = vec![b' '; MAX_FRAME_BYTES + 16];
+    std::fs::write(&oversized_path, &oversized).expect("write oversized");
+    let err = store.load_snapshot(&oversized_path).unwrap_err();
+    assert!(
+        matches!(err, StoreError::InvalidPath(_)),
+        "unexpected err: {err}"
+    );
+}
+
+#[test]
+fn p2_diff_cookies_by_domain_path_and_render_collector_truncated_notice() {
+    let mut old = Snapshot::new(TargetMeta::default(), "2026-11-28T02:45:00Z");
+    old.storage.items = vec![
+        StorageItem {
+            kind: StorageKind::Cookie,
+            scope: None,
+            key: "sid".into(),
+            value: "<REDACTED>".into(),
+            flags: vec!["domain=a.example.com".into(), "path=/".into()],
+        },
+        StorageItem {
+            kind: StorageKind::Cookie,
+            scope: None,
+            key: "sid".into(),
+            value: "<REDACTED>".into(),
+            flags: vec!["domain=b.example.com".into(), "path=/admin".into()],
+        },
+    ];
+
+    let mut new = old.clone();
+    new.storage.items[1].flags.push("HttpOnly".into());
+
+    let diff = diff_snapshots(&old, &new, SectionMask::all());
+    assert_eq!(
+        diff.storage.len(),
+        1,
+        "expected only b.example.com cookie to diff: {:?}",
+        diff.storage
+    );
+    assert_eq!(diff.storage[0].kind, DiffKind::Changed);
+    assert!(diff.storage[0].text.contains("b.example.com"));
+
+    // Distinct domains with identical values/flags must not report `unchanged` when one is removed.
+    let mut removed_one = old.clone();
+    removed_one.storage.items.pop();
+    let diff_removed = diff_snapshots(&old, &removed_one, SectionMask::all());
+    assert_eq!(diff_removed.storage.len(), 1);
+    assert_eq!(diff_removed.storage[0].kind, DiffKind::Removed);
+    assert!(diff_removed.storage[0].text.contains("b.example.com"));
+
+    // Collector-level truncation with 0 omitted in render must NOT emit `+0 omitted`.
+    let mut trunc_snap = Snapshot::new(TargetMeta::default(), "2026-11-28T02:45:00Z");
+    trunc_snap.ui.nodes.push(UiNode {
+        id: "e1".into(),
+        role: "button".into(),
+        name: "OK".into(),
+        value: None,
+        states: vec![],
+        depth: 0,
+        bounds: None,
+    });
+    trunc_snap.ui.truncated = true;
+    let rendered = render_text(
+        &trunc_snap,
+        &RenderOptions {
+            sections: SectionMask {
+                ui: true,
+                logs: false,
+                network: false,
+                storage: false,
+            },
+            budget_chars: None,
+            ..RenderOptions::default()
+        },
+    );
+    assert!(
+        !rendered.contains("+0 omitted"),
+        "unexpected +0 omitted:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("truncated at collector cap"),
+        "missing cap notice:\n{rendered}"
+    );
 }

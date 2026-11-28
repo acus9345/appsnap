@@ -1,17 +1,17 @@
 //! Local `~/.appsnap` snapshot store, history index, atomic writes, and GC.
 
 use std::collections::BTreeMap;
-use std::fs::{self, File};
-use std::io::Write as _;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::{DateTime, Duration, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::model::{Snapshot, TargetKind, slugify};
+use crate::model::{MAX_FRAME_BYTES, Snapshot, TargetKind, slugify};
 
 /// Default snapshot retention age in days.
 pub const DEFAULT_GC_MAX_AGE_DAYS: u64 = 7;
@@ -211,7 +211,11 @@ impl SnapshotStore {
     pub fn list_history(&self, limit: Option<usize>) -> Result<Vec<HistoryEntry>, StoreError> {
         let mut records = self.scan_records()?;
         // Sort newest-first (timestamp desc, then id desc).
-        records.sort_by(|a, b| b.captured_at.cmp(&a.captured_at).then_with(|| b.id.cmp(&a.id)));
+        records.sort_by(|a, b| {
+            b.captured_at
+                .cmp(&a.captured_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
 
         if let Some(n) = limit {
             records.truncate(n);
@@ -247,7 +251,11 @@ impl SnapshotStore {
     ) -> Result<Option<(HistoryEntry, Snapshot)>, StoreError> {
         let want_slug = slugify(target_key_or_label);
         let mut records = self.scan_records()?;
-        records.sort_by(|a, b| b.captured_at.cmp(&a.captured_at).then_with(|| b.id.cmp(&a.id)));
+        records.sort_by(|a, b| {
+            b.captured_at
+                .cmp(&a.captured_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
 
         for rec in records {
             if rec.slug != want_slug {
@@ -272,9 +280,32 @@ impl SnapshotStore {
         Ok(None)
     }
 
-    /// Loads a saved snapshot from a `.json` file.
+    /// Loads a saved snapshot from a `.json` file (bounded to `MAX_FRAME_BYTES`,
+    /// rejecting symlinks).
     pub fn load_snapshot(&self, path: &Path) -> Result<Snapshot, StoreError> {
-        let bytes = fs::read(path)?;
+        let meta = fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() {
+            return Err(StoreError::InvalidPath(format!(
+                "refusing to follow symlinked snapshot: {}",
+                path.display()
+            )));
+        }
+        if !meta.file_type().is_file() {
+            return Err(StoreError::InvalidPath(format!(
+                "snapshot path is not a regular file: {}",
+                path.display()
+            )));
+        }
+        let file = File::open(path)?;
+        let mut bytes = Vec::with_capacity((meta.len() as usize).min(MAX_FRAME_BYTES));
+        file.take((MAX_FRAME_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > MAX_FRAME_BYTES {
+            return Err(StoreError::InvalidPath(format!(
+                "snapshot exceeds maximum size of {MAX_FRAME_BYTES} bytes: {}",
+                path.display()
+            )));
+        }
         let snapshot: Snapshot = serde_json::from_slice(&bytes)?;
         Ok(snapshot)
     }
@@ -288,7 +319,10 @@ impl SnapshotStore {
         }
 
         let now = self.clock.now();
-        let cutoff = now - Duration::days(policy.max_age_days as i64);
+        let clamped_days = policy.max_age_days.min(36_500) as i64;
+        let cutoff = now
+            .checked_sub_signed(Duration::days(clamped_days))
+            .unwrap_or(DateTime::<Utc>::MIN_UTC);
 
         let mut report = GcReport::default();
 
@@ -305,10 +339,8 @@ impl SnapshotStore {
             };
             if name.starts_with(".tmp-") {
                 let meta = entry.metadata()?;
-                let modified: DateTime<Utc> = meta
-                    .modified()
-                    .map(DateTime::<Utc>::from)
-                    .unwrap_or(now);
+                let modified: DateTime<Utc> =
+                    meta.modified().map(DateTime::<Utc>::from).unwrap_or(now);
                 if now.signed_duration_since(modified) > Duration::hours(1)
                     && fs::remove_file(&path).is_ok()
                 {
@@ -320,7 +352,11 @@ impl SnapshotStore {
 
         let mut records = self.scan_records()?;
         // Sort oldest-first for eviction.
-        records.sort_by(|a, b| a.captured_at.cmp(&b.captured_at).then_with(|| a.id.cmp(&b.id)));
+        records.sort_by(|a, b| {
+            a.captured_at
+                .cmp(&b.captured_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
 
         let mut kept = Vec::new();
         for rec in records {
@@ -387,14 +423,16 @@ impl SnapshotStore {
             };
             let len = entry.metadata()?.len();
 
-            let rec = grouped.entry(stem.to_string()).or_insert_with(|| DiskRecord {
-                id: stem.to_string(),
-                slug,
-                captured_at,
-                json_path: None,
-                txt_path: None,
-                size_bytes: 0,
-            });
+            let rec = grouped
+                .entry(stem.to_string())
+                .or_insert_with(|| DiskRecord {
+                    id: stem.to_string(),
+                    slug,
+                    captured_at,
+                    json_path: None,
+                    txt_path: None,
+                    size_bytes: 0,
+                });
             if is_json {
                 rec.json_path = Some(path);
             } else {
@@ -421,7 +459,7 @@ fn remove_record(rec: &DiskRecord) -> (usize, u64) {
     let mut files = 0usize;
     let mut bytes = 0u64;
     for path in [&rec.json_path, &rec.txt_path].into_iter().flatten() {
-        let len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        let len = fs::symlink_metadata(path).map(|m| m.len()).unwrap_or(0);
         if fs::remove_file(path).is_ok() {
             files += 1;
             bytes += len;
@@ -471,7 +509,10 @@ fn write_file_atomic(dest: &Path, bytes: &[u8]) -> Result<(), StoreError> {
     let tmp_path = parent.join(format!(".tmp-{}-{seq}-{file_name}", std::process::id()));
 
     let write_result = (|| -> std::io::Result<()> {
-        let mut file = File::create(&tmp_path)?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         Ok(())
@@ -484,7 +525,7 @@ fn write_file_atomic(dest: &Path, bytes: &[u8]) -> Result<(), StoreError> {
 
     if let Err(err) = fs::rename(&tmp_path, dest) {
         // On Windows, `rename` can fail if `dest` already exists; remove and retry once.
-        if dest.exists() {
+        if dest.symlink_metadata().is_ok() {
             let _ = fs::remove_file(dest);
             if let Err(retry_err) = fs::rename(&tmp_path, dest) {
                 let _ = fs::remove_file(&tmp_path);

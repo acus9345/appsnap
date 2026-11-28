@@ -4,7 +4,7 @@ use std::sync::LazyLock;
 
 use regex::{Captures, Regex};
 
-use crate::model::Snapshot;
+use crate::model::{Snapshot, StorageKind};
 
 const SENSITIVE_KEY_TOKENS: &[&str] = &[
     "token",
@@ -14,6 +14,11 @@ const SENSITIVE_KEY_TOKENS: &[&str] = &[
     "pwd",
     "auth",
     "session",
+    "sessid",
+    "sess",
+    "sid",
+    "csrf",
+    "xsrf",
     "cookie",
     "jwt",
     "api_key",
@@ -42,9 +47,8 @@ static BEARER_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}").expect("valid Bearer regex")
 });
 
-static BASIC_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\bBasic\s+[A-Za-z0-9+/=]{8,}").expect("valid Basic regex")
-});
+static BASIC_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\bBasic\s+[A-Za-z0-9+/=]{8,}").expect("valid Basic regex"));
 
 static PROVIDER_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -54,8 +58,10 @@ static PROVIDER_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static INLINE_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?im)\b(authorization|cookie|set-cookie|x-api-key|proxy-authorization)\s*:\s*[^\r\n]+")
-        .expect("valid inline header regex")
+    Regex::new(
+        r"(?im)\b(authorization|cookie|set-cookie|x-api-key|proxy-authorization)\s*:\s*[^\r\n]+",
+    )
+    .expect("valid inline header regex")
 });
 
 static URL_USERINFO_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -67,9 +73,19 @@ static QUERY_PARAM_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static KV_ASSIGN_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(^|[\s?&;,])([A-Za-z0-9_.-]+)=([^\s&#,;'"<>]+)"#)
-        .expect("valid kv assignment regex")
+    Regex::new(
+        r#"(^|[\s?&;,])([A-Za-z0-9_.-]+)=("[^"\\]*(?:\\.[^"\\]*)*"|'[^'\\]*(?:\\.[^'\\]*)*'|[^\s&#,;'"<>]+)"#,
+    )
+    .expect("valid kv assignment regex")
 });
+
+static REDACTED_SENTINEL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^<REDACTED(?::[a-z0-9_]+)?>$").expect("valid redacted sentinel regex")
+});
+
+pub(crate) fn is_exact_redacted_sentinel(value: &str) -> bool {
+    REDACTED_SENTINEL_RE.is_match(value.trim())
+}
 
 static JSON_KV_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#""([A-Za-z0-9_.-]+)"\s*:\s*"([^"\\]*(?:\\.[^"\\]*)*)""#)
@@ -83,21 +99,22 @@ pub fn is_sensitive_key(key: &str) -> bool {
     if normalized.is_empty() {
         return false;
     }
-    SENSITIVE_KEY_TOKENS.iter().any(|token| {
-        if *token == "pwd" {
-            // Avoid false positives on unrelated words containing "pwd" in the middle.
-            normalized == "pwd"
-                || normalized.starts_with("pwd_")
-                || normalized.ends_with("_pwd")
-                || normalized.contains("_pwd_")
-        } else if *token == "auth" {
-            normalized.contains("auth")
-                && !normalized
-                    .split('_')
-                    .all(|seg| !seg.contains("auth") || seg.starts_with("author"))
-        } else {
-            normalized.contains(token)
+    SENSITIVE_KEY_TOKENS.iter().any(|token| match *token {
+        "pwd" | "sid" | "sess" => {
+            // Avoid false positives on unrelated words like `sidebar`, `inside`, or `assessment`.
+            normalized.split(['_', '.']).any(|seg| seg == *token)
         }
+        "auth" => {
+            normalized.contains("auth")
+                && !normalized.split(['_', '.']).all(|seg| {
+                    !seg.contains("auth")
+                        || matches!(
+                            seg,
+                            "author" | "authors" | "authored" | "authoring" | "authorship"
+                        )
+                })
+        }
+        _ => normalized.contains(token),
     })
 }
 
@@ -134,7 +151,7 @@ pub fn classify_secret_value(value: &str) -> Option<&'static str> {
 #[must_use]
 pub fn redact_key_value(key: &str, value: &str) -> String {
     let trimmed = value.trim();
-    if trimmed.starts_with("<REDACTED") && trimmed.ends_with('>') {
+    if is_exact_redacted_sentinel(trimmed) {
         return trimmed.to_string();
     }
     if is_sensitive_header(key) {
@@ -189,15 +206,23 @@ pub fn redact_text(input: &str) -> String {
     let step3 = KV_ASSIGN_RE.replace_all(&step2, |caps: &Captures<'_>| {
         let sep = &caps[1];
         let key = &caps[2];
-        let val = &caps[3];
-        if val.starts_with("<REDACTED") {
+        let raw_val = &caps[3];
+        let (quote, inner) = if raw_val.len() >= 2
+            && ((raw_val.starts_with('"') && raw_val.ends_with('"'))
+                || (raw_val.starts_with('\'') && raw_val.ends_with('\'')))
+        {
+            (&raw_val[..1], &raw_val[1..raw_val.len() - 1])
+        } else {
+            ("", raw_val)
+        };
+        if is_exact_redacted_sentinel(inner) {
             return caps[0].to_string();
         }
-        if is_sensitive_key(key) || classify_secret_value(val).is_some() {
-            let tag = classify_secret_value(val)
+        if is_sensitive_key(key) || classify_secret_value(inner).is_some() {
+            let tag = classify_secret_value(inner)
                 .map(|k| format!("<REDACTED:{k}>"))
                 .unwrap_or_else(|| "<REDACTED>".to_string());
-            format!("{sep}{key}={tag}")
+            format!("{sep}{key}={quote}{tag}{quote}")
         } else {
             caps[0].to_string()
         }
@@ -230,6 +255,7 @@ fn redact_token_patterns(input: &str) -> String {
 
 /// Redacts all sensitive values across an entire `Snapshot` in place.
 pub fn redact_snapshot(snapshot: &mut Snapshot) {
+    snapshot.target.label = redact_text(&snapshot.target.label);
     if let Some(url) = snapshot.target.url.as_mut() {
         *url = redact_url(url);
     }
@@ -277,7 +303,21 @@ pub fn redact_snapshot(snapshot: &mut Snapshot) {
     }
 
     for item in &mut snapshot.storage.items {
-        item.value = redact_key_value(&item.key, &item.value);
+        if let Some(scope) = item.scope.as_mut() {
+            *scope = redact_text(&redact_url(scope));
+        }
+        if item.kind == StorageKind::Cookie {
+            let trimmed = item.value.trim();
+            if is_exact_redacted_sentinel(trimmed) {
+                item.value = trimmed.to_string();
+            } else if let Some(kind) = classify_secret_value(trimmed) {
+                item.value = format!("<REDACTED:{kind}>");
+            } else {
+                item.value = "<REDACTED>".to_string();
+            }
+        } else {
+            item.value = redact_key_value(&item.key, &item.value);
+        }
         for flag in &mut item.flags {
             *flag = redact_text(flag);
         }
