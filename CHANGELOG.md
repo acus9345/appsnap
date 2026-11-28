@@ -1,0 +1,17 @@
+# Changelog
+
+All notable changes to this project are documented here.
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project uses [Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+## [0.1.0] - 2026-11-28
+
+### Added
+
+- **`appsnap-core`**: Shared `Snapshot` IR, `Collector` trait, default-on secret redaction (sensitive keys, HTTP headers, password inputs, JWTs, `Bearer`/`Basic` credentials, provider tokens), hard-coded ADR-006 denylist (with path canonicalization and symlink/reparse checks), char-budgeted `.appsnap.txt` renderer, structured diff engine, and `~/.appsnap` store/history/GC.
+- **`appsnap-cdp`**: Pure-Rust loopback-only Chrome DevTools Protocol client (HTTP `/json/list` & `/json/version` discovery, RFC 6455 WebSocket, JSON-RPC 2.0) collecting AX/DOM UI trees, console/pageerror logs, network timing/events, and browser storage (`localStorage`, `sessionStorage`, cookies, IndexedDB, Cache Storage).
+- **`appsnap-native`**: Background-only, read-only Windows collectors (ADR-008): top-level window/process discovery, `--remote-debugging-port` detection, COM UI Automation tree with bounded worker slots, IP Helper TCP/UDP sockets, log file tailing, `appsnap run` child stdout/stderr tee, and pure-Rust read-only SQLite + WAL inspection without creating `-shm`/`-wal` sidecars.
+- **`appsnap-mcp`**: Stdio JSON-RPC 2.0 MCP server (`appsnap_targets`, `appsnap_see`, `appsnap_capture`, `appsnap_diff`) supporting NDJSON and `Content-Length` framing.
+- **`appsnap` CLI**: `clap` CLI (`see`, `capture`, `diff`, `targets`, `run`, `history`, `gc`, `mcp`) with automatic `cdp`, `native`, and `cdp+native` hybrid target routing.

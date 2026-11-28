@@ -1,0 +1,175 @@
+# ship:creates-github-release
+# On a v* tag: test, build, publish workspace crates in topological order via
+# trusted publishing (no stored token), then create the GitHub release from CHANGELOG.md.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Tag must match Cargo.toml
+        shell: bash
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "appsnap") | .version')
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version $version"
+            exit 1
+          fi
+      - name: Format check
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --workspace --locked
+
+  build:
+    needs: test
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Install musl tools
+        if: contains(matrix.target, 'musl')
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }} -p appsnap
+      - name: Package
+        shell: bash
+        run: |
+          mkdir -p dist
+          bin="appsnap"
+          archive="$bin-$GITHUB_REF_NAME-${{ matrix.target }}"
+          if [[ "${{ matrix.target }}" == *windows* ]]; then
+            cp "target/${{ matrix.target }}/release/$bin.exe" .
+            7z a "dist/$archive.zip" "$bin.exe" README.md LICENSE CHANGELOG.md
+          else
+            cp "target/${{ matrix.target }}/release/$bin" .
+            tar czf "dist/$archive.tar.gz" "$bin" README.md LICENSE CHANGELOG.md
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*
+
+  publish:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Get a short-lived crates.io token (trusted publishing)
+        id: auth
+        uses: rust-lang/crates-io-auth-action@v1
+      - name: Publish workspace crates in topological order
+        shell: bash
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          is_published() {
+            local crate="$1"
+            local code
+            code=$(curl -s -o /dev/null -w '%{http_code}' -A "release-workflow (github.com/$GITHUB_REPOSITORY)" "https://crates.io/api/v1/crates/$crate/$version")
+            [ "$code" = "200" ]
+          }
+          wait_for_crate() {
+            local crate="$1"
+            for _ in $(seq 1 24); do
+              if is_published "$crate"; then
+                sleep 10
+                return 0
+              fi
+              sleep 5
+            done
+            echo "::warning::Timed out waiting for $crate $version index visibility; continuing"
+          }
+
+          if ! is_published "appsnap-core"; then
+            cargo publish --locked -p appsnap-core
+            wait_for_crate "appsnap-core"
+          else
+            echo "appsnap-core $version is already on crates.io; skipping."
+          fi
+
+          published_mid=false
+          for crate in appsnap-cdp appsnap-native appsnap-mcp; do
+            if ! is_published "$crate"; then
+              cargo publish --locked -p "$crate"
+              published_mid=true
+            else
+              echo "$crate $version is already on crates.io; skipping."
+            fi
+          done
+          if [ "$published_mid" = "true" ]; then
+            wait_for_crate "appsnap-cdp"
+            wait_for_crate "appsnap-native"
+            wait_for_crate "appsnap-mcp"
+          fi
+
+          if ! is_published "appsnap"; then
+            cargo publish --locked -p appsnap
+          else
+            echo "appsnap $version is already on crates.io; skipping."
+          fi
+
+  github-release:
+    needs: [test, build, publish]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      - name: Release notes from CHANGELOG.md
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          awk -v v="$version" '
+            /^## \[/ { if (found) exit; if (index($0, "[" v "]")) { found = 1; next } }
+            found { print }
+          ' CHANGELOG.md > notes.md
+          [ -s notes.md ] || echo "Release $GITHUB_REF_NAME" > notes.md
+      - name: Create the GitHub release (never modifies an existing one)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            echo "Release $GITHUB_REF_NAME already exists."
+            for f in dist/*; do
+              gh release upload "$GITHUB_REF_NAME" "$f" || echo "$f is already attached; left unchanged."
+            done
+          else
+            gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes-file notes.md dist/*
+          fi
