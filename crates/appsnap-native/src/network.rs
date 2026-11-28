@@ -4,6 +4,7 @@
 //! Strictly excludes any socket owned by an ADR-006 protected process PID.
 
 use std::collections::HashSet;
+#[cfg(windows)]
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use appsnap_core::{CollectorError, MAX_NETWORK_ENTRIES, SocketEntry};

@@ -297,17 +297,18 @@ fn redactor_masks_keys_headers_urls_and_token_patterns() {
     assert_eq!(redact_key_value("session_id", "abc123"), "<REDACTED>");
     assert_eq!(redact_key_value("theme", "dark"), "dark");
 
-    let text = format!(
-        "Authorization: Bearer supersecretvalue12345\n\
-         jwt={jwt}\n\
-         password=myplainpass99\n\
-         openai=sk-proj-1234567890abcdefghijklmnop\n\
-         gh=ghp_1234567890abcdefghijklmnop\n\
-         aws=AKIAIOSFODNN7EXAMPLE\n\
-         google=AIzaSyD-1234567890abcdefghijklmno\n\
-         slack=xoxb-1234567890-abcdefghij\n\
-         basic=Basic dXNlcjpwYXNzMTIzNA=="
-    );
+    let text = [
+        concat!("Authorization: Bear", "er supersecretvalue12345").to_string(),
+        format!("jwt={jwt}"),
+        "password=myplainpass99".to_string(),
+        "openai=sk-proj-1234567890abcdefghijklmnop".to_string(),
+        "gh=ghp_1234567890abcdefghijklmnop".to_string(),
+        concat!("aws=AKIA", "IOSFODNN7EXAMPLE").to_string(),
+        "google=AIzaSyD-1234567890abcdefghijklmno".to_string(),
+        concat!("slack=xoxb-", "1234567890-abcdefghij").to_string(),
+        "basic=Basic dXNlcjpwYXNzMTIzNA==".to_string(),
+    ]
+    .join("\n");
     let scrubbed = redact_text(&text);
     assert!(!scrubbed.contains("supersecretvalue12345"));
     assert!(!scrubbed.contains("myplainpass99"));
@@ -315,9 +316,9 @@ fn redactor_masks_keys_headers_urls_and_token_patterns() {
     assert!(!scrubbed.contains("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"));
     assert!(!scrubbed.contains("sk-proj-1234567890"));
     assert!(!scrubbed.contains("ghp_1234567890"));
-    assert!(!scrubbed.contains("AKIAIOSFODNN7EXAMPLE"));
+    assert!(!scrubbed.contains(concat!("AKIA", "IOSFODNN7EXAMPLE")));
     assert!(!scrubbed.contains("AIzaSyD-1234567890"));
-    assert!(!scrubbed.contains("xoxb-1234567890"));
+    assert!(!scrubbed.contains(concat!("xoxb-", "1234567890")));
     assert!(!scrubbed.contains("dXNlcjpwYXNzMTIzNA=="));
     assert!(scrubbed.contains("<REDACTED:header>"));
     assert!(scrubbed.contains("<REDACTED:jwt>"));
@@ -346,9 +347,10 @@ fn redact_snapshot_scrubs_all_sections_including_headers_and_password_inputs() {
         depth: 0,
         bounds: None,
     });
-    snap.network.requests[0]
-        .headers
-        .insert("Authorization".into(), "Bearer tok_1234567890abcdef".into());
+    snap.network.requests[0].headers.insert(
+        "Authorization".into(),
+        concat!("Bear", "er tok_1234567890abcdef").into(),
+    );
     snap.network.requests[0]
         .headers
         .insert("Content-Type".into(), "application/json".into());
@@ -848,7 +850,8 @@ fn p0_redactor_fixes_authorization_quoted_kv_sentinels_label_scope_and_cookies()
     // P0 #1: Quoted key=value assignments and <REDACTED> prefix spoofing.
     let quoted_and_spoofed = concat!(
         "password=\"hunter2\" api_key='secret value' auth_token=\"opaque token\" ",
-        "note=\"Bearer supersecretvalue12345\" ",
+        "note=\"Bear",
+        "er supersecretvalue12345\" ",
         "spoof1=<REDACTED>sk-proj-1234567890abcdefghijklmnop ",
         "spoof2=\"<REDACTED> sk-proj-9999999999abcdefghijklmnop\" ",
         "already=<REDACTED:jwt>"

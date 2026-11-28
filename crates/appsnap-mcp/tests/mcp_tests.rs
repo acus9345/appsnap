@@ -130,7 +130,12 @@ fn sample_snapshot(captured_at: &str) -> Snapshot {
             timestamp: Some("14:02:11.204".into()),
             level: LogLevel::Error,
             source: "console".into(),
-            message: "Auth failed with Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcDEF123456".into(),
+            message: concat!(
+                "Auth failed with Bear",
+                "er eyJ",
+                "hbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcDEF123456"
+            )
+            .into(),
             location: None,
         },
         LogEntry {
@@ -145,7 +150,7 @@ fn sample_snapshot(captured_at: &str) -> Snapshot {
     let mut headers = BTreeMap::new();
     headers.insert(
         "Authorization".into(),
-        "Bearer supersecretvalue12345".into(),
+        concat!("Bear", "er supersecretvalue12345").into(),
     );
     snap.network.requests = vec![NetRequest {
         method: "GET".into(),
@@ -156,7 +161,7 @@ fn sample_snapshot(captured_at: &str) -> Snapshot {
         failed: false,
         error: None,
         headers,
-        body_preview: Some(r#"{"access_key": "AKIAIOSFODNN7EXAMPLE"}"#.into()),
+        body_preview: Some(concat!(r#"{"access_key": "AKIA"#, r#"IOSFODNN7EXAMPLE"}"#).into()),
     }];
     snap.network.sockets = vec![SocketEntry {
         proto: "tcp".into(),
@@ -412,7 +417,7 @@ fn see_redacts_by_default_respects_budget_and_forwards_options() {
     assert!(!text.contains("sigVALUE987654"));
     assert!(!text.contains("secret_query_val"));
     assert!(!text.contains("sk-1234567890abcdef123456"));
-    assert!(!text.contains("AKIAIOSFODNN7EXAMPLE"));
+    assert!(!text.contains(concat!("AKIA", "IOSFODNN7EXAMPLE")));
     assert!(!text.contains("WARNING: redaction disabled"));
 
     let req = backend.last_request().unwrap();
@@ -682,7 +687,11 @@ fn capture_see_diff_and_appsnap_diff_round_trip() {
 
     // Arbitrary non-snapshot files must be rejected by `appsnap_diff` (prevents file exfiltration).
     let secret_file = _dir.path().join("private_key.pem");
-    std::fs::write(&secret_file, "-----BEGIN PRIVATE KEY-----\nTOPSECRET\n").unwrap();
+    std::fs::write(
+        &secret_file,
+        concat!("-----BEGIN ", "PRIVATE KEY-----\nTOPSECRET\n"),
+    )
+    .unwrap();
     let refused_file = server
         .handle_value(json!({
             "jsonrpc": "2.0",

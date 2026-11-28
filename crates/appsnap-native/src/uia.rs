@@ -7,7 +7,9 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use appsnap_core::{CollectorError, MAX_UI_NODES, UiNode, UiSection};
+use appsnap_core::{CollectorError, UiSection};
+#[cfg(windows)]
+use appsnap_core::{MAX_UI_NODES, UiNode};
 
 /// Maximum control-tree nesting depth walked by the UIA collector.
 pub const MAX_UIA_DEPTH: u16 = 24;

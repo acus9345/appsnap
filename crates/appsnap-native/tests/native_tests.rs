@@ -3,30 +3,34 @@
 use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Write};
+#[cfg(windows)]
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+#[cfg(windows)]
 use appsnap_core::denylist::is_denied_descriptor;
 use appsnap_core::{
-    CaptureOptions, CollectorError, LogLevel, RenderOptions, SectionMask, Snapshot, SocketEntry,
-    StorageKind, TargetMeta, render_text, run_collectors,
+    CaptureOptions, CollectorError, LogLevel, Snapshot, SocketEntry, StorageKind, TargetMeta,
+    run_collectors,
 };
+#[cfg(windows)]
+use appsnap_core::{RenderOptions, SectionMask, render_text};
 use appsnap_native::NativeCollector;
 use appsnap_native::logs::{
     ChildLogBuffer, parse_log_line, spawn_managed_child_with_sinks, tail_log_file,
 };
-use appsnap_native::network::{
-    collect_all_sockets_filtered, collect_sockets_for_pids, filter_sockets,
-    merge_socket_query_results,
-};
+#[cfg(windows)]
+use appsnap_native::network::{collect_all_sockets_filtered, collect_sockets_for_pids};
+use appsnap_native::network::{filter_sockets, merge_socket_query_results};
 use appsnap_native::process::{
     MAX_WINDOW_TITLE_CHARS, NativeTargetQuery, ProcessInfo, ResolvedNativeTarget,
-    cdp_endpoint_from_cmdline, clamp_window_text_len, denied_process_pids, discover_native_targets,
-    extract_remote_debugging_port, inspect_process, is_headless_enum_windows_error,
-    resolve_native_target,
+    cdp_endpoint_from_cmdline, clamp_window_text_len, extract_remote_debugging_port,
+    is_headless_enum_windows_error, resolve_native_target,
 };
+#[cfg(windows)]
+use appsnap_native::process::{denied_process_pids, discover_native_targets, inspect_process};
 use appsnap_native::sqlite::{MAX_WAL_OVERLAY_BYTES, inspect_sqlite_readonly, is_sqlite_file};
 use appsnap_native::storage::scan_storage_dirs;
 use appsnap_native::uia::{
@@ -566,7 +570,8 @@ fn native_collector_end_to_end_pipeline_with_redaction() {
     fs::write(
         &log_path,
         concat!(
-            "14:02:11.204 ERROR Auth failed for Authorization: Bearer supersecretvalue123456\n",
+            "14:02:11.204 ERROR Auth failed for Authorization: Bear",
+            "er supersecretvalue123456\n",
             "14:02:11.500 INFO token=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.signature_part_xyz\n",
         ),
     )

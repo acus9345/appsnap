@@ -81,13 +81,33 @@ jobs:
       contents: read
       id-token: write
     steps:
+      - name: Check whether any workspace crate needs publishing
+        id: check
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          needs_publish=false
+          for crate in appsnap-core appsnap-cdp appsnap-native appsnap-mcp appsnap; do
+            code=$(curl -s -o /dev/null -w '%{http_code}' -A "release-workflow (github.com/$GITHUB_REPOSITORY)" "https://crates.io/api/v1/crates/$crate/$version")
+            if [ "$code" != "200" ]; then
+              echo "$crate $version not yet on crates.io (HTTP $code); publish required."
+              needs_publish=true
+            else
+              echo "$crate $version is already on crates.io."
+            fi
+          done
+          echo "needs_publish=$needs_publish" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
+        if: steps.check.outputs.needs_publish == 'true'
       - name: Install Rust
+        if: steps.check.outputs.needs_publish == 'true'
         uses: dtolnay/rust-toolchain@stable
       - name: Get a short-lived crates.io token (trusted publishing)
+        if: steps.check.outputs.needs_publish == 'true'
         id: auth
         uses: rust-lang/crates-io-auth-action@v1
       - name: Publish workspace crates in topological order
+        if: steps.check.outputs.needs_publish == 'true'
         shell: bash
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}

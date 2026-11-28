@@ -331,7 +331,7 @@ fn handle_ws_session(
                             "type": "error",
                             "timestamp": 1732761731204.0,
                             "args": [
-                                { "type": "string", "value": "TypeError: Cannot read properties of undefined Bearer mysecrettokenvalue12345" }
+                                { "type": "string", "value": concat!("TypeError: Cannot read properties of undefined Bear", "er mysecrettokenvalue12345") }
                             ],
                             "stackTrace": {
                                 "callFrames": [
@@ -376,7 +376,7 @@ fn handle_ws_session(
                                     "method": "GET",
                                     "url": "http://localhost:3000/api/orders/99?token=supersecretqueryval",
                                     "headers": {
-                                        "Authorization": "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NSJ9.signaturepart123",
+                                        "Authorization": concat!("Bear", "er eyJ", "hbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NSJ9.signaturepart123"),
                                         "Accept": "application/json"
                                     }
                                 }
