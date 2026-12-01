@@ -7,9 +7,9 @@ use serde_json::Value;
 
 use crate::client::CdpEvent;
 
-/// Converts collected CDP log/console/exception events into `out.logs`, enforcing
-/// `MAX_LOG_ENTRIES` while retaining the newest entries.
-pub(crate) fn collect_logs(events: &[CdpEvent], out: &mut Snapshot) {
+/// Parses CDP console/log/exception events into [`LogEntry`] values without
+/// requiring a full [`Snapshot`].
+pub(crate) fn parse_log_events(events: &[CdpEvent]) -> Vec<LogEntry> {
     let mut parsed = Vec::new();
     for event in events {
         match event.method.as_str() {
@@ -31,6 +31,13 @@ pub(crate) fn collect_logs(events: &[CdpEvent], out: &mut Snapshot) {
             _ => {}
         }
     }
+    parsed
+}
+
+/// Converts collected CDP log/console/exception events into `out.logs`, enforcing
+/// `MAX_LOG_ENTRIES` while retaining the newest entries.
+pub(crate) fn collect_logs(events: &[CdpEvent], out: &mut Snapshot) {
+    let parsed = parse_log_events(events);
 
     if parsed.is_empty() {
         return;

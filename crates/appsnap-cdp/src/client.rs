@@ -192,6 +192,20 @@ impl CdpClient {
         hard_deadline: Instant,
         timeout_ms: u64,
     ) -> Result<Vec<CdpEvent>, CollectorError> {
+        let (events, _closed) =
+            self.poll_events_with_status(watch_duration, hard_deadline, timeout_ms)?;
+        Ok(events)
+    }
+
+    /// Collects buffered events plus new incoming events over `watch_duration`
+    /// and reports whether the remote WebSocket closed cleanly (`closed = true`).
+    pub fn poll_events_with_status(
+        &mut self,
+        watch_duration: Duration,
+        hard_deadline: Instant,
+        timeout_ms: u64,
+    ) -> Result<(Vec<CdpEvent>, bool), CollectorError> {
+        let mut closed = false;
         if !watch_duration.is_zero() {
             let watch_end = (Instant::now() + watch_duration).min(hard_deadline);
             while Instant::now() < watch_end {
@@ -216,12 +230,15 @@ impl CdpClient {
                     }
                     Ok(WsMessage::Binary(_)) => {}
                     Err(CollectorError::Timeout { .. }) => break,
-                    Err(CollectorError::Connection(_)) => break,
+                    Err(CollectorError::Connection(_)) => {
+                        closed = true;
+                        break;
+                    }
                     Err(err) => return Err(err),
                 }
             }
         }
-        Ok(self.drain_events())
+        Ok((self.drain_events(), closed))
     }
 
     /// Sends a polite close frame and drops the connection.

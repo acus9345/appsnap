@@ -19,7 +19,8 @@ use appsnap_core::{
 use appsnap_core::{RenderOptions, SectionMask, render_text};
 use appsnap_native::NativeCollector;
 use appsnap_native::logs::{
-    ChildLogBuffer, parse_log_line, spawn_managed_child_with_sinks, tail_log_file,
+    ChildLogBuffer, DEFAULT_LOG_TAIL_BYTES, collect_log_files_incremental, parse_log_line,
+    read_log_file_incremental, spawn_managed_child_with_sinks, tail_log_file,
 };
 #[cfg(windows)]
 use appsnap_native::network::{collect_all_sockets_filtered, collect_sockets_for_pids};
@@ -1156,4 +1157,155 @@ fn test_wal_cksum(data: &[u8], initial: (u32, u32)) -> (u32, u32) {
         s1 = s1.wrapping_add(w1).wrapping_add(s0);
     }
     (s0, s1)
+}
+
+#[test]
+fn incremental_log_file_handles_append_unchanged_truncation_and_rotation() {
+    let dir = tempdir().expect("tempdir");
+    let log_path = dir.path().join("app.log");
+    fs::write(
+        &log_path,
+        "12:00:01 INFO boot one\n12:00:02 WARN boot two\n",
+    )
+    .expect("write initial");
+
+    // 1. Initial read returns initial lines and produces cursor.
+    let first = read_log_file_incremental(&log_path, None, 100, DEFAULT_LOG_TAIL_BYTES)
+        .expect("initial read");
+    assert_eq!(first.entries.len(), 2);
+    assert!(!first.reset);
+
+    // 2. Second read with no change returns empty (`unchanged`).
+    let second = read_log_file_incremental(
+        &log_path,
+        Some(&first.next_cursor),
+        100,
+        DEFAULT_LOG_TAIL_BYTES,
+    )
+    .expect("unchanged read");
+    assert!(second.entries.is_empty());
+    assert!(!second.reset);
+
+    // 3. Append new line -> returns only the new line.
+    {
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(&log_path)
+            .expect("open append");
+        writeln!(f, "12:00:03 ERROR appended error").expect("append");
+    }
+    let third = read_log_file_incremental(
+        &log_path,
+        Some(&second.next_cursor),
+        100,
+        DEFAULT_LOG_TAIL_BYTES,
+    )
+    .expect("append read");
+    assert_eq!(third.entries.len(), 1);
+    assert_eq!(third.entries[0].level, LogLevel::Error);
+    assert!(third.entries[0].message.contains("appended error"));
+    assert!(!third.reset);
+
+    // 4. Truncate to shorter content -> cursor resets cleanly.
+    fs::write(&log_path, "12:01:00 INFO truncated fresh\n").expect("truncate");
+    let fourth = read_log_file_incremental(
+        &log_path,
+        Some(&third.next_cursor),
+        100,
+        DEFAULT_LOG_TAIL_BYTES,
+    )
+    .expect("truncated read");
+    assert!(fourth.reset);
+    assert!(
+        fourth
+            .reset_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("truncated"))
+    );
+    assert_eq!(fourth.entries.len(), 1);
+    assert!(fourth.entries[0].message.contains("truncated fresh"));
+
+    // 5. Rotate/replace with DIFFERENT content LONGER than previous offset -> hash mismatch resets cursor.
+    fs::write(
+        &log_path,
+        "12:02:00 INFO rotated line A with extra padding to exceed prior length\n\
+         12:02:01 WARN rotated line B\n",
+    )
+    .expect("rotate");
+    let fifth = read_log_file_incremental(
+        &log_path,
+        Some(&fourth.next_cursor),
+        100,
+        DEFAULT_LOG_TAIL_BYTES,
+    )
+    .expect("rotated read");
+    assert!(fifth.reset);
+    assert!(
+        fifth
+            .reset_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("rotated"))
+    );
+    assert_eq!(fifth.entries.len(), 2);
+    assert!(fifth.entries[0].message.contains("rotated line A"));
+
+    // 6. Multi-file incremental helper enforces ADR-006.
+    let mut cursors = std::collections::BTreeMap::new();
+    let denied = PathBuf::from(r"C:\Users\User\Tools\sing-box\proxy.log");
+    let err = collect_log_files_incremental(&[denied], &mut cursors, 50)
+        .expect_err("ADR-006 path must be refused");
+    assert!(matches!(err, CollectorError::DeniedTarget { .. }));
+}
+
+#[test]
+fn child_log_buffer_read_since_tracks_cursor_and_eviction() {
+    let buf = ChildLogBuffer::new(3);
+    buf.push_line("stdout", "line 1");
+    buf.push_line("stderr", "ERROR line 2");
+
+    let r1 = buf.read_since(0);
+    assert_eq!(r1.entries.len(), 2);
+    assert_eq!(r1.next_cursor, 2);
+    assert_eq!(r1.dropped, 0);
+
+    let r2 = buf.read_since(r1.next_cursor);
+    assert!(r2.entries.is_empty());
+    assert_eq!(r2.next_cursor, 2);
+
+    buf.push_line("stdout", "line 3");
+    let r3 = buf.read_since(r2.next_cursor);
+    assert_eq!(r3.entries.len(), 1);
+    assert_eq!(r3.entries[0].message, "line 3");
+    assert_eq!(r3.next_cursor, 3);
+
+    // Overflow ring capacity (3) before reading -> dropped count is reported.
+    for i in 4..=8 {
+        buf.push_line("stdout", &format!("line {i}"));
+    }
+    let r4 = buf.read_since(r3.next_cursor);
+    assert_eq!(r4.entries.len(), 3);
+    assert_eq!(r4.dropped, 2);
+    assert_eq!(r4.entries[0].message, "line 6");
+    assert_eq!(r4.entries[2].message, "line 8");
+}
+
+#[test]
+fn managed_child_drop_kills_running_process() {
+    let buf = ChildLogBuffer::default();
+    let (prog, args): (&str, Vec<String>) = if cfg!(windows) {
+        (
+            "cmd",
+            vec!["/C".to_string(), "ping -n 30 127.0.0.1 >nul".to_string()],
+        )
+    } else {
+        ("sh", vec!["-c".to_string(), "sleep 30".to_string()])
+    };
+
+    let child = spawn_managed_child_with_sinks(prog, &args, None, None, buf).expect("spawn child");
+    let start = std::time::Instant::now();
+    drop(child);
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(5),
+        "dropping ManagedChild should kill child promptly instead of waiting 30s"
+    );
 }

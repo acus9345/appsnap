@@ -3,18 +3,21 @@
 
 use std::collections::HashSet;
 use std::path::Path;
+use std::time::Duration;
 
 use appsnap_cdp::{
-    CdpCollector, CdpEndpoint, DEFAULT_CDP_PORTS, DEFAULT_PROBE_TIMEOUT_MS, discover_cdp_targets,
+    CdpCollector, CdpCollectorConfig, CdpEndpoint, CdpLogStream, DEFAULT_CDP_PORTS,
+    DEFAULT_PROBE_TIMEOUT_MS, discover_cdp_targets,
 };
 use appsnap_core::{
-    CaptureOptions, Collector, CollectorError, Snapshot, TargetDescriptor, TargetKind, TargetMeta,
-    denylist, filter_targets, run_collectors,
+    CaptureOptions, Collector, CollectorError, LogBatch, LogCursorStore, LogsSection,
+    MAX_LOG_ENTRIES, Snapshot, SnapshotStore, StreamCursorState, TargetDescriptor, TargetKind,
+    TargetMeta, denylist, enforce_logs_cap, filter_targets, redact_logs_section, run_collectors,
 };
-use appsnap_mcp::{CaptureRequest, McpBackend};
+use appsnap_mcp::{CaptureRequest, LogsRequest, McpBackend};
 use appsnap_native::{
-    ChildLogBuffer, NativeCollector, ResolvedNativeTarget, discover_native_targets,
-    list_top_level_windows, resolve_target_pid, resolve_target_str,
+    ChildLogBuffer, NativeCollector, ResolvedNativeTarget, collect_log_files_incremental,
+    discover_native_targets, list_top_level_windows, resolve_target_pid, resolve_target_str,
 };
 
 /// Parameters for capturing a [`appsnap_native::ManagedChild`] spawned by `appsnap run`.
@@ -364,6 +367,248 @@ impl McpBackend for AppSnapBackend {
         Err(CollectorError::TargetNotFound(
             "no target specified; pass a target name/ID, --cdp <endpoint>, --pid <pid>, --log <path>, or --storage-dir <path>".to_string(),
         ))
+    }
+
+    fn collect_logs(
+        &self,
+        request: &LogsRequest,
+        store: &SnapshotStore,
+    ) -> Result<LogBatch, CollectorError> {
+        let target_str = request
+            .target
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let cdp_arg = request
+            .cdp_endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let capture_req = request.to_capture_request();
+        check_pre_capture_denylist(target_str, cdp_arg, &capture_req.options)?;
+
+        let has_live_target = target_str.is_some() || cdp_arg.is_some() || request.pid.is_some();
+        if !has_live_target && request.log_paths.is_empty() {
+            return Err(CollectorError::TargetNotFound(
+                "no log source specified; pass a target name/ID, --cdp <endpoint>, --pid <pid>, or --log <path>".to_string(),
+            ));
+        }
+
+        let agent_id = request.effective_agent_id().to_string();
+        let mut cursor_key = request.cursor_key();
+
+        if !request.since_last {
+            let mut snapshot = self.capture_snapshot(&capture_req)?;
+            denylist::check_target_meta(&snapshot.target)?;
+            enforce_logs_cap(&mut snapshot.logs);
+            return Ok(LogBatch::from_section(
+                agent_id,
+                cursor_key,
+                snapshot.logs,
+                request.redact,
+                None,
+            ));
+        }
+
+        let cursor_store = LogCursorStore::from_snapshot_store(store);
+        let mut cursor_file = cursor_store
+            .load(&agent_id)
+            .map_err(|e| CollectorError::Other(format!("failed to load log cursor: {e}")))?;
+
+        let mut combined_entries = Vec::new();
+        let mut total_seen = 0usize;
+        let mut truncated = false;
+        let mut reset_reasons = Vec::new();
+
+        if has_live_target {
+            let mut cdp_req = request.clone();
+            cdp_req.log_paths.clear();
+            if let Some(mut stream) = self.open_cdp_log_stream(&cdp_req)? {
+                let cdp_stream_key = stream.stream_key();
+                if request.log_paths.is_empty() {
+                    cursor_key = cdp_stream_key.clone();
+                }
+                let wait = Duration::from_millis(request.watch_ms.max(50));
+                let cdp_entries = stream.poll(wait)?;
+                stream.close();
+
+                let mut sec = LogsSection {
+                    entries: cdp_entries,
+                    total_count: None,
+                    truncated: false,
+                };
+                enforce_logs_cap(&mut sec);
+                if request.redact {
+                    redact_logs_section(&mut sec);
+                }
+                let stream_state = cursor_file
+                    .streams
+                    .entry(cdp_stream_key.clone())
+                    .or_insert_with(|| StreamCursorState::new(cdp_stream_key));
+                let delta = stream_state.advance(&sec.entries);
+                total_seen = total_seen.saturating_add(delta.len());
+                combined_entries.extend(delta);
+            } else {
+                let mut target_only_req = capture_req;
+                target_only_req.options.log_paths.clear();
+                let mut snapshot = self.capture_snapshot(&target_only_req)?;
+                denylist::check_target_meta(&snapshot.target)?;
+                enforce_logs_cap(&mut snapshot.logs);
+                if request.redact {
+                    redact_logs_section(&mut snapshot.logs);
+                }
+
+                let target_stream_key = format!("target:{}", snapshot.target.target_key());
+                let stream = cursor_file
+                    .streams
+                    .entry(target_stream_key.clone())
+                    .or_insert_with(|| StreamCursorState::new(target_stream_key));
+                let delta = stream.advance(&snapshot.logs.entries);
+                total_seen = total_seen.saturating_add(delta.len());
+                combined_entries.extend(delta);
+            }
+        }
+
+        if !request.log_paths.is_empty() {
+            let (file_entries, file_total, file_truncated, file_resets) =
+                collect_log_files_incremental(
+                    &request.log_paths,
+                    &mut cursor_file.files,
+                    MAX_LOG_ENTRIES,
+                )?;
+            total_seen = total_seen.saturating_add(file_total);
+            truncated |= file_truncated;
+            reset_reasons.extend(file_resets);
+            combined_entries.extend(file_entries);
+        }
+
+        cursor_store
+            .save(&mut cursor_file)
+            .map_err(|e| CollectorError::Other(format!("failed to save log cursor: {e}")))?;
+
+        let mut logs = LogsSection {
+            entries: combined_entries,
+            total_count: Some(total_seen),
+            truncated,
+        };
+        enforce_logs_cap(&mut logs);
+
+        let reset_reason = if reset_reasons.is_empty() {
+            None
+        } else {
+            Some(reset_reasons.join("; "))
+        };
+        Ok(LogBatch::from_section(
+            agent_id,
+            cursor_key,
+            logs,
+            request.redact,
+            reset_reason,
+        ))
+    }
+}
+
+impl AppSnapBackend {
+    /// Resolves a [`CdpLogStream`] when the request targets a CDP or hybrid
+    /// (`--remote-debugging-port`) app. Returns `Ok(None)` when no CDP endpoint
+    /// is applicable (e.g. file-only or non-CDP native target).
+    pub fn open_cdp_log_stream(
+        &self,
+        request: &LogsRequest,
+    ) -> Result<Option<CdpLogStream>, CollectorError> {
+        let target_str = request
+            .target
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let cdp_arg = request
+            .cdp_endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        check_pre_capture_denylist(target_str, cdp_arg, &request.to_capture_request().options)?;
+
+        let resolved_config = if let Some(ep) = cdp_arg {
+            let mut cfg = CdpCollectorConfig::new(ep);
+            cfg.allow_remote = request.allow_remote_cdp;
+            cfg.target_query = target_str
+                .map(strip_cdp_prefix)
+                .filter(|q| !q.is_empty())
+                .map(ToOwned::to_owned);
+            Some(cfg)
+        } else if let Some(pid) = request.pid {
+            let resolved = resolve_target_pid(pid)?;
+            resolved.cdp_endpoint.map(|ep| {
+                let mut cfg = CdpCollectorConfig::new(ep);
+                cfg.allow_remote = request.allow_remote_cdp;
+                cfg
+            })
+        } else if let Some(raw_target) = target_str {
+            if is_direct_cdp_url(raw_target) {
+                let mut cfg = CdpCollectorConfig::new(raw_target);
+                cfg.allow_remote = request.allow_remote_cdp;
+                Some(cfg)
+            } else if let Some(rest) = strip_prefix_ignore_ascii_case(raw_target, "cdp:") {
+                let rest = rest.trim();
+                if rest.is_empty() {
+                    return Err(CollectorError::TargetNotFound(
+                        "empty `cdp:` selector; pass `cdp:<port>`, `cdp:<url>`, or `cdp:<query>`"
+                            .to_string(),
+                    ));
+                }
+                let ep = if looks_like_cdp_endpoint(rest) {
+                    rest.to_string()
+                } else {
+                    self.find_discovered_cdp_target(rest)?
+                        .cdp_endpoint
+                        .ok_or_else(|| {
+                            CollectorError::TargetNotFound(format!(
+                                "discovered CDP target `{rest}` has no debugger endpoint"
+                            ))
+                        })?
+                };
+                let mut cfg = CdpCollectorConfig::new(ep);
+                cfg.allow_remote = request.allow_remote_cdp;
+                Some(cfg)
+            } else if let Some((pid, _)) = parse_native_target_id(raw_target)? {
+                let resolved = resolve_target_pid(pid)?;
+                resolved.cdp_endpoint.map(|ep| {
+                    let mut cfg = CdpCollectorConfig::new(ep);
+                    cfg.allow_remote = request.allow_remote_cdp;
+                    cfg
+                })
+            } else {
+                match resolve_target_str(raw_target) {
+                    Ok(resolved) => resolved.cdp_endpoint.map(|ep| {
+                        let mut cfg = CdpCollectorConfig::new(ep);
+                        cfg.allow_remote = request.allow_remote_cdp;
+                        cfg
+                    }),
+                    Err(err @ CollectorError::DeniedTarget { .. }) => return Err(err),
+                    Err(CollectorError::TargetNotFound(native_msg)) => {
+                        if let Ok(matched) = self.find_discovered_cdp_target(raw_target)
+                            && let Some(ep) = matched.cdp_endpoint
+                        {
+                            let mut cfg = CdpCollectorConfig::new(ep);
+                            cfg.allow_remote = request.allow_remote_cdp;
+                            Some(cfg)
+                        } else {
+                            return Err(CollectorError::TargetNotFound(native_msg));
+                        }
+                    }
+                    Err(other) => return Err(other),
+                }
+            }
+        } else {
+            None
+        };
+
+        match resolved_config {
+            Some(cfg) => CdpLogStream::connect(&cfg, request.timeout_ms).map(Some),
+            None => Ok(None),
+        }
     }
 }
 

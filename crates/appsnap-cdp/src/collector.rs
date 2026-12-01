@@ -4,8 +4,8 @@
 use std::time::{Duration, Instant};
 
 use appsnap_core::{
-    CaptureOptions, Collector, CollectorError, MAX_FRAME_BYTES, Snapshot, TargetKind,
-    check_target_meta,
+    CaptureOptions, Collector, CollectorError, LogEntry, MAX_FRAME_BYTES, Snapshot, TargetKind,
+    TargetMeta, check_target_meta,
 };
 use serde_json::json;
 
@@ -144,6 +144,107 @@ impl Collector for CdpCollector {
         let result = run_session(&mut client, opts, overall_deadline, timeout_ms, out);
         client.close();
         result
+    }
+}
+
+/// Long-lived CDP WebSocket log stream for `--follow` mode, keeping `Runtime`
+/// and `Log` domains enabled and polling incremental console/exception entries.
+pub struct CdpLogStream {
+    client: CdpClient,
+    ws_endpoint: String,
+    target_label: String,
+    timeout_ms: u64,
+    closed: bool,
+}
+
+impl CdpLogStream {
+    /// Connects to the CDP target described by `config` and enables `Runtime`
+    /// and `Log` domains for streaming log collection.
+    pub fn connect(config: &CdpCollectorConfig, timeout_ms: u64) -> Result<Self, CollectorError> {
+        let effective_timeout = timeout_ms.max(1);
+        let deadline = Instant::now() + Duration::from_millis(effective_timeout);
+
+        let resolved = resolve_ws_url_bounded(
+            &config.endpoint,
+            config.target_query.as_deref(),
+            effective_timeout,
+            config.max_frame_bytes,
+            config.allow_remote,
+        )?;
+
+        let label = resolved
+            .title
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| resolved.url.as_deref().filter(|s| !s.trim().is_empty()))
+            .unwrap_or(&config.endpoint)
+            .to_string();
+
+        let meta = TargetMeta {
+            label: label.clone(),
+            kind: TargetKind::Cdp,
+            url: resolved.url.clone(),
+            title: resolved.title.clone(),
+            ..TargetMeta::default()
+        };
+        check_target_meta(&meta)?;
+
+        let mut client = CdpClient::connect_until(
+            &resolved.ws_endpoint,
+            deadline,
+            effective_timeout,
+            config.max_frame_bytes,
+            config.allow_remote,
+        )?;
+
+        enable_domain(&mut client, "Runtime.enable", deadline, effective_timeout)?;
+        enable_domain(&mut client, "Log.enable", deadline, effective_timeout)?;
+
+        Ok(Self {
+            client,
+            ws_endpoint: resolved.ws_endpoint.to_url(),
+            target_label: label,
+            timeout_ms: effective_timeout,
+            closed: false,
+        })
+    }
+
+    /// Stable stream key for cursor persistence (`cdp:<ws_endpoint>`).
+    #[must_use]
+    pub fn stream_key(&self) -> String {
+        format!("cdp:{}", self.ws_endpoint)
+    }
+
+    /// Human-readable label for the connected CDP target.
+    #[must_use]
+    pub fn target_label(&self) -> &str {
+        &self.target_label
+    }
+
+    /// Returns `true` once the remote WebSocket has closed.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    /// Polls for new CDP console/log/exception events up to `wait`.
+    pub fn poll(&mut self, wait: Duration) -> Result<Vec<LogEntry>, CollectorError> {
+        if self.closed {
+            return Ok(Vec::new());
+        }
+        let hard_deadline = Instant::now() + wait + Duration::from_millis(self.timeout_ms.max(100));
+        let (events, closed) =
+            self.client
+                .poll_events_with_status(wait, hard_deadline, self.timeout_ms)?;
+        if closed {
+            self.closed = true;
+        }
+        Ok(logs::parse_log_events(&events))
+    }
+
+    /// Closes the underlying CDP WebSocket politely.
+    pub fn close(self) {
+        self.client.close();
     }
 }
 

@@ -9,8 +9,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use appsnap_cdp::{
-    CdpCollector, CdpEndpoint, compute_accept_key, discover_cdp_targets, fetch_cdp_version,
-    list_cdp_targets,
+    CdpCollector, CdpCollectorConfig, CdpEndpoint, CdpLogStream, compute_accept_key,
+    discover_cdp_targets, fetch_cdp_version, list_cdp_targets,
 };
 use appsnap_core::{
     CaptureOptions, Collector, CollectorError, LogLevel, RenderOptions, SectionMask, Snapshot,
@@ -1239,4 +1239,120 @@ fn storage_scope_strips_userinfo_from_page_url() {
             assert!(!scope.contains("SuperSecretPass"));
         }
     }
+}
+
+#[test]
+fn cdp_log_stream_polls_initial_and_live_console_events_without_reconnecting() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock ws");
+    let addr = listener.local_addr().unwrap();
+
+    let server_handle = thread::spawn(move || {
+        // 1. Discovery request (`/json/list`)
+        if let Ok((mut stream, _)) = listener.accept() {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            if let Some((req_line, _)) = read_http_request(&mut stream)
+                && req_line.starts_with("GET /json/list ")
+            {
+                let body = serde_json::to_string(&json!([{
+                    "id": "PAGE-STREAM",
+                    "type": "page",
+                    "title": "Stream Tab",
+                    "url": "http://localhost:3000/stream",
+                    "webSocketDebuggerUrl": format!("ws://127.0.0.1:{}/devtools/page/PAGE-STREAM", addr.port())
+                }]))
+                .unwrap();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        }
+
+        // 2. WebSocket session
+        if let Ok((mut stream, _)) = listener.accept() {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+            let (_, headers) = read_http_request(&mut stream).unwrap_or_default();
+            let key = headers
+                .iter()
+                .find_map(|(k, v)| {
+                    if k.eq_ignore_ascii_case("sec-websocket-key") {
+                        Some(v.clone())
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_default();
+            let accept = compute_accept_key(&key);
+            let upgrade = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            let _ = stream.write_all(upgrade.as_bytes());
+            let _ = stream.flush();
+
+            // Expect Runtime.enable and Log.enable
+            for _ in 0..2 {
+                if let Some((_op, payload)) = read_client_ws_frame(&mut stream) {
+                    let parsed: Value = serde_json::from_slice(&payload).unwrap();
+                    let id = parsed["id"].as_u64().unwrap();
+                    let method = parsed["method"].as_str().unwrap_or("");
+                    send_ws_json(&mut stream, &json!({ "id": id, "result": {} }));
+                    if method == "Runtime.enable" {
+                        send_ws_json(
+                            &mut stream,
+                            &json!({
+                                "method": "Runtime.consoleAPICalled",
+                                "params": {
+                                    "type": "log",
+                                    "timestamp": 1_732_761_731_000.0,
+                                    "args": [{ "type": "string", "value": "initial boot log" }]
+                                }
+                            }),
+                        );
+                    }
+                }
+            }
+
+            // Wait briefly, then push a second live event without reconnecting.
+            thread::sleep(Duration::from_millis(90));
+            send_ws_json(
+                &mut stream,
+                &json!({
+                    "method": "Runtime.exceptionThrown",
+                    "params": {
+                        "timestamp": 1_732_761_732_000.0,
+                        "exceptionDetails": {
+                            "text": "Uncaught",
+                            "exception": { "description": "Error: live stream boom" }
+                        }
+                    }
+                }),
+            );
+            thread::sleep(Duration::from_millis(80));
+            let _ = write_server_ws_frame(&mut stream, true, 0x8, &[]);
+        }
+    });
+
+    let cfg = CdpCollectorConfig::new(format!("http://127.0.0.1:{}", addr.port()));
+    let mut stream = CdpLogStream::connect(&cfg, 2_000).expect("connect stream");
+    assert!(stream.stream_key().contains("PAGE-STREAM"));
+
+    let first = stream.poll(Duration::from_millis(40)).expect("first poll");
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].message, "initial boot log");
+
+    let mut collected = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && collected.is_empty() {
+        let batch = stream.poll(Duration::from_millis(60)).expect("follow poll");
+        collected.extend(batch);
+    }
+    assert_eq!(collected.len(), 1, "expected live exception: {collected:?}");
+    assert_eq!(collected[0].level, LogLevel::Error);
+    assert!(collected[0].message.contains("live stream boom"));
+
+    stream.close();
+    let _ = server_handle.join();
 }

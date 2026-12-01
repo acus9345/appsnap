@@ -1,5 +1,5 @@
 //! MCP tool definitions and execution logic (`appsnap_targets`, `appsnap_see`,
-//! `appsnap_capture`, and `appsnap_diff`).
+//! `appsnap_capture`, `appsnap_diff`, and `appsnap_logs`).
 
 use std::fmt::Write as _;
 use std::fs;
@@ -8,13 +8,13 @@ use std::path::{Path, PathBuf};
 
 use appsnap_core::{
     CaptureOptions, DEFAULT_BUDGET_CHARS, DEFAULT_TIMEOUT_MS, LogLevel, MAX_FRAME_BYTES,
-    RenderOptions, SectionMask, Snapshot, SnapshotStore, TargetDescriptor, denylist,
-    diff_snapshots, diff_text_lines, filter_targets, redact_snapshot, render_diff, render_json,
-    render_text,
+    MAX_VALUE_RENDER_CHARS, RenderOptions, SectionMask, Snapshot, SnapshotStore, TargetDescriptor,
+    denylist, diff_snapshots, diff_text_lines, filter_targets, redact_snapshot, render_diff,
+    render_json, render_logs_text_with_warning, render_text, sanitize_agent_id,
 };
 use serde_json::{Map, Value, json};
 
-use crate::backend::{CaptureRequest, McpBackend};
+use crate::backend::{CaptureRequest, LogsRequest, McpBackend};
 use crate::protocol::{CallToolResult, ToolDefinition};
 
 /// Maximum `watch_ms` accepted over MCP (5 minutes) to prevent runaway waits.
@@ -32,7 +32,7 @@ impl InvalidParamsError {
     }
 }
 
-/// Returns the JSON Schema definitions for all 4 `appsnap` MCP tools.
+/// Returns the JSON Schema definitions for all 5 `appsnap` MCP tools.
 #[must_use]
 pub fn tool_definitions() -> Vec<ToolDefinition> {
     vec![
@@ -108,7 +108,89 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 "additionalProperties": false
             }),
         },
+        ToolDefinition {
+            name: "appsnap_logs".to_string(),
+            description: "Read or incrementally tail logs (CDP console/exceptions and local `--log` files) with error/warning priority budgeting and secret redaction. Pass `since_last: true` to return only new lines since this agent's previous call (or `unchanged`).".to_string(),
+            input_schema: logs_tool_schema(),
+        },
     ]
+}
+
+fn logs_tool_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "target": {
+                "type": "string",
+                "description": "Target selector: window title substring, `cdp:<query>`, target ID, or executable name."
+            },
+            "cdp": {
+                "type": "string",
+                "description": "Explicit CDP endpoint (`port`, `host:port`, `http://...`, or `ws://...`)."
+            },
+            "allow_remote_cdp": {
+                "type": "boolean",
+                "default": false,
+                "description": "Explicit opt-in to connect to non-loopback CDP endpoints."
+            },
+            "pid": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Explicit native process ID."
+            },
+            "log_paths": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "Local log file paths to tail."
+            },
+            "since_last": {
+                "type": "boolean",
+                "default": false,
+                "description": "Return only new log lines since this agent's previous call (or `unchanged`)."
+            },
+            "agent_id": {
+                "type": "string",
+                "default": "default",
+                "description": "Agent identifier for per-agent cursor persistence under `~/.appsnap/cursors/`."
+            },
+            "watch_ms": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": MAX_WATCH_MS,
+                "default": 0,
+                "description": "Milliseconds to collect live console events."
+            },
+            "budget": {
+                "type": "integer",
+                "minimum": 1,
+                "default": DEFAULT_BUDGET_CHARS,
+                "description": "Character budget for rendered `[logs]` output."
+            },
+            "full": {
+                "type": "boolean",
+                "default": false,
+                "description": "Disable character budget truncation."
+            },
+            "json": {
+                "type": "boolean",
+                "default": false,
+                "description": "Return structured JSON instead of compact text."
+            },
+            "timeout_ms": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": MAX_TIMEOUT_MS,
+                "default": DEFAULT_TIMEOUT_MS,
+                "description": "Per-collector timeout in milliseconds."
+            },
+            "redact": {
+                "type": "boolean",
+                "default": true,
+                "description": "Redact secrets (tokens, cookies, API keys, JWTs). ON by default."
+            }
+        },
+        "additionalProperties": false
+    })
 }
 
 fn capture_tool_schema(include_diff_and_save: bool) -> Value {
@@ -256,7 +338,7 @@ fn capture_tool_schema(include_diff_and_save: bool) -> Value {
     })
 }
 
-/// Dispatches a `tools/call` invocation to one of the 4 built-in tools.
+/// Dispatches a `tools/call` invocation to one of the 5 built-in tools.
 pub(crate) fn dispatch_tool(
     name: &str,
     arguments: &Map<String, Value>,
@@ -268,6 +350,7 @@ pub(crate) fn dispatch_tool(
         "appsnap_see" => handle_see(arguments, backend, store),
         "appsnap_capture" => handle_capture(arguments, backend, store),
         "appsnap_diff" => handle_diff(arguments, store),
+        "appsnap_logs" => handle_logs(arguments, backend, store),
         other => Err(InvalidParamsError::new(format!("unknown tool `{other}`"))),
     }
 }
@@ -571,6 +654,132 @@ fn handle_see(
         }
     }
 
+    Ok(CallToolResult::text(output))
+}
+
+fn handle_logs(
+    args: &Map<String, Value>,
+    backend: &dyn McpBackend,
+    store: &SnapshotStore,
+) -> Result<CallToolResult, InvalidParamsError> {
+    reject_unknown_keys(
+        args,
+        &[
+            "target",
+            "cdp",
+            "allow_remote_cdp",
+            "pid",
+            "log_paths",
+            "since_last",
+            "agent_id",
+            "watch_ms",
+            "budget",
+            "full",
+            "json",
+            "timeout_ms",
+            "redact",
+        ],
+    )?;
+
+    let target = parse_opt_str(args, "target")?.map(str::to_string);
+    let cdp_endpoint = parse_opt_str(args, "cdp")?.map(str::to_string);
+    let allow_remote_cdp = parse_opt_bool(args, "allow_remote_cdp")?.unwrap_or(false);
+    let pid = parse_opt_u32_nonzero(args, "pid")?;
+    let log_paths = parse_opt_path_vec(args, "log_paths")?;
+    let since_last = parse_opt_bool(args, "since_last")?.unwrap_or(false);
+    let agent_id = match parse_opt_str(args, "agent_id")? {
+        Some(raw) => {
+            if raw.trim().is_empty() {
+                return Err(InvalidParamsError::new(
+                    "argument `agent_id` must not be empty",
+                ));
+            }
+            sanitize_agent_id(raw).map_err(|e| InvalidParamsError::new(e.to_string()))?;
+            Some(raw.trim().to_string())
+        }
+        None => None,
+    };
+    let watch_ms = parse_opt_u64(args, "watch_ms")?.unwrap_or(0);
+    if watch_ms > MAX_WATCH_MS {
+        return Err(InvalidParamsError::new(format!(
+            "`watch_ms` must be <= {MAX_WATCH_MS}"
+        )));
+    }
+    let full = parse_opt_bool(args, "full")?.unwrap_or(false);
+    let budget = parse_opt_usize_nonzero(args, "budget")?;
+    let budget_chars = if full {
+        None
+    } else {
+        Some(budget.unwrap_or(DEFAULT_BUDGET_CHARS))
+    };
+    let json_output = parse_opt_bool(args, "json")?.unwrap_or(false);
+    let timeout_ms = parse_opt_u64(args, "timeout_ms")?.unwrap_or(DEFAULT_TIMEOUT_MS);
+    if timeout_ms == 0 || timeout_ms > MAX_TIMEOUT_MS {
+        return Err(InvalidParamsError::new(format!(
+            "`timeout_ms` must be between 1 and {MAX_TIMEOUT_MS}"
+        )));
+    }
+    let redact = parse_opt_bool(args, "redact")?.unwrap_or(true);
+
+    let request = LogsRequest {
+        target,
+        cdp_endpoint,
+        allow_remote_cdp,
+        pid,
+        log_paths,
+        since_last,
+        agent_id,
+        watch_ms,
+        budget_chars,
+        redact,
+        timeout_ms,
+    };
+
+    if let Some(target) = request.target.as_deref()
+        && denylist::is_denied_text(target)
+    {
+        return Ok(CallToolResult::error(format!(
+            "refused to inspect ADR-006 denied target `{target}`: protected by ADR-006 proxy denylist"
+        )));
+    }
+    if let Some(ep) = request.cdp_endpoint.as_deref()
+        && denylist::is_denied_text(ep)
+    {
+        return Ok(CallToolResult::error(format!(
+            "refused to inspect ADR-006 denied target `{ep}`: protected by ADR-006 proxy denylist"
+        )));
+    }
+    for path in &request.log_paths {
+        if let Err(err) = denylist::check_path(path) {
+            return Ok(CallToolResult::error(err.to_string()));
+        }
+    }
+
+    let batch = match backend.collect_logs(&request, store) {
+        Ok(b) => b,
+        Err(err) => return Ok(CallToolResult::error(err.to_string())),
+    };
+
+    if json_output {
+        return match serde_json::to_string_pretty(&batch) {
+            Ok(s) => Ok(CallToolResult::text(s)),
+            Err(err) => Ok(CallToolResult::error(format!(
+                "failed to serialize logs: {err}"
+            ))),
+        };
+    }
+
+    if request.since_last && batch.logs.entries.is_empty() {
+        return Ok(CallToolResult::text("unchanged"));
+    }
+
+    let output = render_logs_text_with_warning(
+        &batch.logs,
+        batch.redacted,
+        batch.reset_reason.as_deref(),
+        request.budget_chars,
+        MAX_VALUE_RENDER_CHARS,
+    );
     Ok(CallToolResult::text(output))
 }
 

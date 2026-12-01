@@ -4,7 +4,7 @@ use std::sync::LazyLock;
 
 use regex::{Captures, Regex};
 
-use crate::model::{Snapshot, StorageKind};
+use crate::model::{LogEntry, LogsSection, Snapshot, StorageKind};
 
 const SENSITIVE_KEY_TOKENS: &[&str] = &[
     "token",
@@ -253,6 +253,21 @@ fn redact_token_patterns(input: &str) -> String {
         .into_owned()
 }
 
+/// Redacts secrets in a single [`LogEntry`] in place.
+pub fn redact_log_entry(entry: &mut LogEntry) {
+    entry.message = redact_text(&entry.message);
+    if let Some(loc) = entry.location.as_mut() {
+        *loc = redact_url(loc);
+    }
+}
+
+/// Redacts secrets across all entries in a [`LogsSection`] in place.
+pub fn redact_logs_section(section: &mut LogsSection) {
+    for entry in &mut section.entries {
+        redact_log_entry(entry);
+    }
+}
+
 /// Redacts all sensitive values across an entire `Snapshot` in place.
 pub fn redact_snapshot(snapshot: &mut Snapshot) {
     snapshot.target.label = redact_text(&snapshot.target.label);
@@ -282,12 +297,7 @@ pub fn redact_snapshot(snapshot: &mut Snapshot) {
         node.name = redact_text(&node.name);
     }
 
-    for entry in &mut snapshot.logs.entries {
-        entry.message = redact_text(&entry.message);
-        if let Some(loc) = entry.location.as_mut() {
-            *loc = redact_url(loc);
-        }
-    }
+    redact_logs_section(&mut snapshot.logs);
 
     for req in &mut snapshot.network.requests {
         req.url = redact_url(&req.url);
