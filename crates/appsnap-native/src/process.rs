@@ -541,11 +541,64 @@ pub fn inspect_process(pid: u32) -> Result<ProcessInfo, CollectorError> {
         .and_then(extract_remote_debugging_port);
     let memory_bytes = query_memory_bytes(pid);
 
+    let mut child_pids = collect_non_denied_descendants(&snap, pid);
+    child_pids.sort_unstable();
+
+    let info = ProcessInfo {
+        pid,
+        parent_pid: row.parent_pid,
+        name: row.name.clone(),
+        exe_path,
+        command_line,
+        memory_bytes,
+        cdp_port,
+        child_pids,
+    };
+
+    check_process_info(&info)?;
+    Ok(info)
+}
+
+/// Returns `(pid, thread_count)` pairs for `root_pid` and all non-denied
+/// descendant processes, enforcing ADR-006 on the root before returning.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn snapshot_process_tree_members(
+    root_pid: u32,
+) -> Result<Vec<(u32, u32)>, CollectorError> {
+    let snap = snapshot_processes()?;
+    let Some(row) = snap.by_pid.get(&root_pid) else {
+        return Err(CollectorError::TargetNotFound(format!(
+            "process pid {root_pid} not found"
+        )));
+    };
+
+    check_process(Some(&row.name), None)?;
+    let exe_path = query_exe_path(root_pid);
+    let command_line = query_command_line(root_pid);
+    if is_denied_process_entry(&row.name, exe_path.as_deref(), command_line.as_deref()) {
+        return Err(CollectorError::DeniedTarget {
+            target: row.name.clone(),
+            reason: "protected by ADR-006 proxy denylist".to_string(),
+        });
+    }
+
+    let children = collect_non_denied_descendants(&snap, root_pid);
+    let mut members = Vec::with_capacity(1 + children.len());
+    members.push((root_pid, row.threads));
+    for child in children {
+        if let Some(child_row) = snap.by_pid.get(&child) {
+            members.push((child, child_row.threads));
+        }
+    }
+    Ok(members)
+}
+
+fn collect_non_denied_descendants(snap: &ProcSnapshot, root_pid: u32) -> Vec<u32> {
     let mut child_pids = Vec::new();
     let mut queue = VecDeque::new();
     let mut visited = HashSet::new();
-    visited.insert(pid);
-    queue.push_back(pid);
+    visited.insert(root_pid);
+    queue.push_back(root_pid);
 
     while let Some(cur) = queue.pop_front() {
         if let Some(children) = snap.children_by_ppid.get(&cur) {
@@ -567,21 +620,7 @@ pub fn inspect_process(pid: u32) -> Result<ProcessInfo, CollectorError> {
             }
         }
     }
-    child_pids.sort_unstable();
-
-    let info = ProcessInfo {
-        pid,
-        parent_pid: row.parent_pid,
-        name: row.name.clone(),
-        exe_path,
-        command_line,
-        memory_bytes,
-        cdp_port,
-        child_pids,
-    };
-
-    check_process_info(&info)?;
-    Ok(info)
+    child_pids
 }
 
 /// Returns the set of PIDs currently running on the host that match ADR-006's
@@ -604,6 +643,30 @@ pub fn denied_process_pids() -> HashSet<u32> {
         }
     }
     denied
+}
+
+/// Partition `target_pids` into `(allowed, denied)` sets under ADR-006 without
+/// opening handles to unrelated processes on the host.
+#[must_use]
+pub(crate) fn partition_pids_by_denylist(target_pids: &[u32]) -> (HashSet<u32>, HashSet<u32>) {
+    let snap = snapshot_processes().ok();
+    let mut allowed = HashSet::with_capacity(target_pids.len());
+    let mut denied = HashSet::new();
+    for &pid in target_pids {
+        let row_name = snap
+            .as_ref()
+            .and_then(|s| s.by_pid.get(&pid))
+            .map(|r| r.name.as_str());
+        let name_denied = row_name.is_some_and(|n| is_denied_process_name(n) || is_denied_path(n));
+        let exe_denied =
+            !name_denied && query_exe_path(pid).is_some_and(|exe| is_denied_path(&exe));
+        if name_denied || exe_denied {
+            denied.insert(pid);
+        } else {
+            allowed.insert(pid);
+        }
+    }
+    (allowed, denied)
 }
 
 /// Finds the primary visible top-level window belonging to `pid` (if any),
@@ -660,6 +723,7 @@ struct ProcSnapshotRow {
     pid: u32,
     parent_pid: Option<u32>,
     name: String,
+    threads: u32,
 }
 
 #[derive(Debug, Default)]
@@ -755,6 +819,7 @@ mod platform {
                         pid,
                         parent_pid: ppid,
                         name,
+                        threads: entry.cntThreads,
                     },
                 );
                 // SAFETY: `entry.dwSize` remains valid across iterations.

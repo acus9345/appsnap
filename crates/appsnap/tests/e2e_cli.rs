@@ -1098,3 +1098,88 @@ fn read_ws_text_frame(stream: &mut TcpStream) -> std::io::Result<Option<String>>
     }
     Ok(Some(String::from_utf8_lossy(&payload).into_owned()))
 }
+
+#[test]
+fn cli_metrics_snapshot_watch_run_and_adr006_refusal() {
+    let tmp = TempDir::new().expect("tempdir");
+    let store = tmp.path().join("store");
+    let my_pid = std::process::id().to_string();
+
+    // 1. `appsnap see --pid <pid> --sections metrics --watch 120` renders `[metrics]` with min/max.
+    let see_out = appsnap_cmd(&store)
+        .args([
+            "see",
+            "--pid",
+            &my_pid,
+            "--sections",
+            "metrics",
+            "--watch",
+            "120",
+        ])
+        .output()
+        .expect("run see metrics");
+    assert!(
+        see_out.status.success(),
+        "see metrics failed: {}",
+        String::from_utf8_lossy(&see_out.stderr)
+    );
+    let see_text = String::from_utf8_lossy(&see_out.stdout);
+    assert!(see_text.contains("[metrics]"), "stdout:\n{see_text}");
+    assert!(see_text.contains("mem="), "stdout:\n{see_text}");
+    assert!(see_text.contains("min "), "stdout:\n{see_text}");
+    assert!(see_text.contains("max "), "stdout:\n{see_text}");
+    assert!(see_text.contains("handles="), "stdout:\n{see_text}");
+    assert!(see_text.contains("threads="), "stdout:\n{see_text}");
+    assert!(see_text.contains("sockets="), "stdout:\n{see_text}");
+
+    // 2. `appsnap metrics --pid <pid> --watch 100` works standalone.
+    let metrics_out = appsnap_cmd(&store)
+        .args(["metrics", "--pid", &my_pid, "--watch", "100"])
+        .output()
+        .expect("run metrics");
+    assert!(
+        metrics_out.status.success(),
+        "metrics failed: {}",
+        String::from_utf8_lossy(&metrics_out.stderr)
+    );
+    let metrics_text = String::from_utf8_lossy(&metrics_out.stdout);
+    assert!(
+        metrics_text.contains("[metrics]"),
+        "stdout:\n{metrics_text}"
+    );
+
+    // 3. `appsnap run --watch 250` collects `[metrics]` alongside `[logs]`.
+    let run_out = appsnap_cmd(&store)
+        .args([
+            "run",
+            "--watch",
+            "250",
+            "--quiet",
+            "--",
+            "cmd",
+            "/C",
+            "echo metrics-run-ok & ping -n 2 127.0.0.1 >nul",
+        ])
+        .output()
+        .expect("run appsnap run --watch");
+    assert!(
+        run_out.status.success(),
+        "run failed: {}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    let run_text = String::from_utf8_lossy(&run_out.stdout);
+    assert!(run_text.contains("[metrics]"), "stdout:\n{run_text}");
+    assert!(run_text.contains("mem="), "stdout:\n{run_text}");
+
+    // 4. ADR-006 refusal on `appsnap metrics sing-box.exe`.
+    let denied = appsnap_cmd(&store)
+        .args(["metrics", "sing-box.exe"])
+        .output()
+        .expect("run denied metrics");
+    assert!(!denied.status.success());
+    let err = String::from_utf8_lossy(&denied.stderr);
+    assert!(
+        err.contains("ADR-006") || err.to_ascii_lowercase().contains("refused"),
+        "expected ADR-006 error, got: {err}"
+    );
+}

@@ -1035,6 +1035,7 @@ fn ui_falls_back_to_dom_when_ax_tree_is_unsupported() {
             logs: false,
             network: false,
             storage: false,
+            metrics: false,
         },
         timeout_ms: 2_000,
         ..CaptureOptions::default()
@@ -1080,6 +1081,7 @@ fn websocket_handles_fragmented_frames_and_interleaved_ping_pong() {
             logs: false,
             network: false,
             storage: false,
+            metrics: false,
         },
         timeout_ms: 2_000,
         ..CaptureOptions::default()
@@ -1158,6 +1160,7 @@ fn timeouts_are_enforced_for_http_discovery_and_cdp_rpc() {
             logs: false,
             network: false,
             storage: false,
+            metrics: false,
         },
         timeout_ms: 150,
         ..CaptureOptions::default()
@@ -1200,6 +1203,7 @@ fn max_frame_bytes_rejects_oversized_http_and_ws_payloads() {
             logs: false,
             network: false,
             storage: false,
+            metrics: false,
         },
         timeout_ms: 1_000,
         ..CaptureOptions::default()
@@ -1221,6 +1225,7 @@ fn storage_scope_strips_userinfo_from_page_url() {
             logs: false,
             network: false,
             storage: true,
+            metrics: false,
         },
         timeout_ms: 2_000,
         ..CaptureOptions::default()

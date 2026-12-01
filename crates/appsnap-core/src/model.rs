@@ -66,6 +66,8 @@ pub struct Snapshot {
     pub network: NetworkSection,
     #[serde(default)]
     pub storage: StorageSection,
+    #[serde(default)]
+    pub metrics: MetricsSection,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     #[serde(default = "default_true")]
@@ -89,6 +91,7 @@ impl Snapshot {
             logs: LogsSection::default(),
             network: NetworkSection::default(),
             storage: StorageSection::default(),
+            metrics: MetricsSection::default(),
             warnings: Vec::new(),
             redacted: true,
         }
@@ -492,6 +495,108 @@ impl StorageSection {
     }
 }
 
+/// Single point-in-time resource sample aggregated across a target process tree.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ProcessMetricsSample {
+    /// Elapsed milliseconds since sampling began (`0` for a single snapshot sample).
+    #[serde(default)]
+    pub timestamp_ms: u64,
+    /// Number of non-denied processes in the sampled tree (root + descendants).
+    #[serde(default)]
+    pub process_count: u32,
+    /// CPU usage across the process tree in tenths of a percent (`1000` = `100.0%` of one core).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_pct_tenths: Option<u32>,
+    /// Resident / working-set memory across the process tree in bytes.
+    #[serde(default)]
+    pub memory_bytes: u64,
+    /// Total open OS handles or file descriptors across the process tree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handles: Option<u64>,
+    /// Total OS threads across the process tree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threads: Option<u32>,
+    /// Open TCP/UDP sockets owned by the process tree (ADR-006 filtered).
+    #[serde(default)]
+    pub open_sockets: u32,
+}
+
+/// Minimum or maximum values observed across a `--watch` sampling window.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ProcessMetricsExtremes {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_pct_tenths: Option<u32>,
+    #[serde(default)]
+    pub memory_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handles: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threads: Option<u32>,
+    #[serde(default)]
+    pub open_sockets: u32,
+}
+
+/// Category of meaningful resource anomaly detected over time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MetricsAlertKind {
+    MemoryRising,
+    CpuPinned,
+    CpuRecovered,
+    HandlesRising,
+    ThreadsRising,
+    SocketsRising,
+}
+
+impl MetricsAlertKind {
+    /// Short lowercase label used in compact text lines.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::MemoryRising => "memory rising",
+            Self::CpuPinned => "cpu pinned",
+            Self::CpuRecovered => "cpu recovered",
+            Self::HandlesRising => "handles rising",
+            Self::ThreadsRising => "threads rising",
+            Self::SocketsRising => "sockets rising",
+        }
+    }
+}
+
+/// Concise anomaly or meaningful-change line emitted from sampled metrics.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetricsAlert {
+    pub kind: MetricsAlertKind,
+    #[serde(default)]
+    pub timestamp_ms: u64,
+    pub message: String,
+}
+
+/// Captured process-tree metrics section (`[metrics]`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MetricsSection {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current: Option<ProcessMetricsSample>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<ProcessMetricsExtremes>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<ProcessMetricsExtremes>,
+    #[serde(default)]
+    pub sample_count: usize,
+    #[serde(default)]
+    pub window_ms: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alerts: Vec<MetricsAlert>,
+}
+
+impl MetricsSection {
+    /// Returns `true` when no metrics sample or alert was recorded.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.current.is_none() && self.alerts.is_empty()
+    }
+}
+
 /// Bitmask selecting which sections to collect, render, or diff.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SectionMask {
@@ -499,6 +604,8 @@ pub struct SectionMask {
     pub logs: bool,
     pub network: bool,
     pub storage: bool,
+    #[serde(default = "default_true")]
+    pub metrics: bool,
 }
 
 impl Default for SectionMask {
@@ -515,6 +622,7 @@ impl SectionMask {
             logs: true,
             network: true,
             storage: true,
+            metrics: true,
         }
     }
 
@@ -525,6 +633,7 @@ impl SectionMask {
             logs: false,
             network: false,
             storage: false,
+            metrics: false,
         }
     }
 
@@ -534,6 +643,7 @@ impl SectionMask {
             + (self.logs as usize)
             + (self.network as usize)
             + (self.storage as usize)
+            + (self.metrics as usize)
     }
 
     /// Parses a comma-separated list such as `"ui,logs"` or `"all"`.
@@ -550,11 +660,12 @@ impl SectionMask {
                 "logs" | "log" => mask.logs = true,
                 "network" | "net" => mask.network = true,
                 "storage" | "store" => mask.storage = true,
+                "metrics" | "metric" => mask.metrics = true,
                 "all" => return Ok(Self::all()),
                 "" => {}
                 other => {
                     return Err(format!(
-                        "unknown section `{other}` (expected one of: ui, logs, network, storage, all)"
+                        "unknown section `{other}` (expected one of: ui, logs, network, storage, metrics, all)"
                     ));
                 }
             }

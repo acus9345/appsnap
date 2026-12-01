@@ -150,7 +150,7 @@ fn capture_tool_schema(include_diff_and_save: bool) -> Value {
                 { "type": "string" },
                 { "type": "array", "items": { "type": "string" } }
             ],
-            "description": "Sections to capture (`ui,logs,network,storage` or `all`)."
+            "description": "Sections to capture (`ui,logs,network,storage,metrics` or `all`)."
         }),
     );
     props.insert(
@@ -650,9 +650,18 @@ fn build_one_line_summary(snapshot: &Snapshot, id: &str, size_bytes: u64) -> Str
     let storage_count = snapshot.storage.items.len();
 
     let mut line = format!(
-        "\"{}\" ({}) | ui={ui_count} logs={log_count} ({err_count} err) net={req_count} ({fail_count} fail, {sock_count} sock) storage={storage_count} | id={id} ({size_bytes}B)",
+        "\"{}\" ({}) | ui={ui_count} logs={log_count} ({err_count} err) net={req_count} ({fail_count} fail, {sock_count} sock) storage={storage_count}",
         snapshot.target.label, snapshot.target.kind
     );
+    if let Some(cur) = &snapshot.metrics.current {
+        let _ = write!(
+            line,
+            " metrics=(mem={}, sock={})",
+            appsnap_core::format_bytes(cur.memory_bytes),
+            cur.open_sockets
+        );
+    }
+    let _ = write!(line, " | id={id} ({size_bytes}B)");
     if !snapshot.redacted {
         line.push_str(" | [WARNING: redaction disabled]");
     }

@@ -1157,3 +1157,128 @@ fn test_wal_cksum(data: &[u8], initial: (u32, u32)) -> (u32, u32) {
     }
     (s0, s1)
 }
+
+// ---------------------------------------------------------------------------
+// Metrics Collector & Leak Detection Tests
+// ---------------------------------------------------------------------------
+
+struct MockMetricsSampler {
+    samples: Vec<appsnap_core::ProcessMetricsSample>,
+    idx: usize,
+}
+
+impl appsnap_native::ProcessTreeSampler for MockMetricsSampler {
+    fn sample(
+        &mut self,
+        elapsed_ms: u64,
+    ) -> Result<appsnap_core::ProcessMetricsSample, CollectorError> {
+        let mut s = if self.idx < self.samples.len() {
+            let item = self.samples[self.idx].clone();
+            self.idx += 1;
+            item
+        } else {
+            return Err(CollectorError::TargetNotFound("mock exited".to_string()));
+        };
+        if s.timestamp_ms == 0 && self.idx > 1 {
+            s.timestamp_ms = elapsed_ms;
+        }
+        Ok(s)
+    }
+}
+
+#[test]
+fn metrics_follow_and_watch_with_mock_sampler_reports_memory_rising_not_raw_samples() {
+    use appsnap_core::{MetricsFollowConfig, ProcessMetricsSample};
+    use appsnap_native::{
+        FollowMetricsOptions, collect_metrics_window, follow_metrics_with_sampler,
+    };
+    use std::time::Duration;
+
+    let mb = 1024 * 1024;
+    let samples: Vec<ProcessMetricsSample> = (0..10u64)
+        .map(|i| ProcessMetricsSample {
+            timestamp_ms: i * 500,
+            process_count: 2,
+            cpu_pct_tenths: Some(150),
+            memory_bytes: (10 + i) * mb,
+            handles: Some(120),
+            threads: Some(8),
+            open_sockets: 3,
+        })
+        .collect();
+
+    let mut watch_sampler = MockMetricsSampler {
+        samples: samples.clone(),
+        idx: 0,
+    };
+    let section =
+        collect_metrics_window(&mut watch_sampler, 120, 25, &MetricsFollowConfig::default())
+            .expect("watch metrics");
+    assert!(section.sample_count >= 2);
+    assert!(section.min.is_some());
+    assert!(section.max.is_some());
+
+    let mut follow_sampler = MockMetricsSampler { samples, idx: 0 };
+    let mut out = Vec::new();
+    let opts = FollowMetricsOptions {
+        label: "leaky-app".to_string(),
+        pid: 9999,
+        interval: Duration::from_millis(10),
+        duration: Some(Duration::from_millis(500)),
+        json: false,
+        config: MetricsFollowConfig::default(),
+    };
+    follow_metrics_with_sampler(&mut follow_sampler, &opts, &mut out).expect("follow metrics");
+    let text = String::from_utf8(out).expect("utf8");
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(
+        lines.iter().any(|l| l.contains("memory rising")),
+        "expected 'memory rising' alert in:\n{text}"
+    );
+    assert!(
+        lines.len() <= 3,
+        "expected concise lines (baseline + memory rising + exit), not raw sample stream:\n{text}"
+    );
+    assert_eq!(appsnap_native::compute_watch_step_ms(4_000, 1_200), 1_200);
+    assert_eq!(appsnap_native::compute_watch_step_ms(1_200, 800), 600);
+    assert_eq!(appsnap_native::compute_watch_step_ms(40, 10), 25);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_live_process_tree_metrics_collects_cpu_memory_handles_threads_and_sockets() {
+    use appsnap_native::collect_metrics_for_pid;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind socket");
+    let _local = listener.local_addr().expect("addr");
+    let section = collect_metrics_for_pid(std::process::id(), &[], 120, 40)
+        .expect("collect live process metrics");
+    let cur = section.current.expect("current sample");
+    assert!(cur.process_count >= 1);
+    assert!(cur.memory_bytes > 0);
+    assert!(cur.handles.is_some_and(|h| h > 0));
+    assert!(cur.threads.is_some_and(|t| t >= 1));
+    assert!(cur.cpu_pct_tenths.is_some());
+    assert!(cur.open_sockets >= 1);
+    assert!(section.sample_count >= 2);
+    assert!(section.min.is_some());
+    assert!(section.max.is_some());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_live_process_tree_metrics_collects_proc_stats() {
+    use appsnap_native::collect_metrics_for_pid;
+
+    let section = collect_metrics_for_pid(std::process::id(), &[], 120, 40)
+        .expect("collect live linux /proc process metrics");
+    let cur = section.current.expect("current sample");
+    assert!(cur.process_count >= 1);
+    assert!(cur.memory_bytes > 0);
+    assert!(cur.handles.is_some_and(|h| h > 0));
+    assert!(cur.threads.is_some_and(|t| t >= 1));
+    assert!(cur.cpu_pct_tenths.is_some());
+    assert!(section.sample_count >= 2);
+    assert!(section.min.is_some());
+    assert!(section.max.is_some());
+}

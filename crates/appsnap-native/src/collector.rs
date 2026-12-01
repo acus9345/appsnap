@@ -9,6 +9,7 @@ use appsnap_core::{
 };
 
 use crate::logs::{ChildLogBuffer, collect_log_files};
+use crate::metrics::{DEFAULT_METRICS_INTERVAL_MS, collect_metrics_for_pid};
 use crate::network::collect_sockets_for_pids;
 use crate::process::{
     NativeTargetQuery, ResolvedNativeTarget, check_process_info, resolve_native_target,
@@ -277,6 +278,30 @@ impl Collector for NativeCollector {
             out.storage.items.extend(items);
             out.storage.total_count = Some(prior_total.saturating_add(total));
             out.storage.truncated |= truncated;
+        }
+
+        // 7. [metrics] Read-only process-tree CPU, memory, handles, threads, and sockets.
+        if opts.sections.metrics
+            && let Some(ref target) = resolved
+        {
+            match collect_metrics_for_pid(
+                target.pid,
+                &self.extra_pids,
+                opts.watch_ms,
+                DEFAULT_METRICS_INTERVAL_MS,
+            ) {
+                Ok(section) => {
+                    if out.target.memory_bytes.is_none() {
+                        out.target.memory_bytes = section.current.as_ref().map(|c| c.memory_bytes);
+                    }
+                    out.metrics = section;
+                }
+                Err(err @ CollectorError::DeniedTarget { .. }) => return Err(err),
+                Err(err) => {
+                    out.warnings
+                        .push(format!("native metrics capture skipped: {err}"));
+                }
+            }
         }
 
         Ok(())

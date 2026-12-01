@@ -114,4 +114,5 @@ fn clear_snapshot_payload(snapshot: &mut Snapshot) {
     snapshot.network.requests.clear();
     snapshot.network.sockets.clear();
     snapshot.storage.items.clear();
+    snapshot.metrics = crate::model::MetricsSection::default();
 }

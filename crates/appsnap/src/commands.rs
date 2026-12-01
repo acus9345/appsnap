@@ -5,23 +5,28 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use appsnap_core::{
     CaptureOptions, CollectorError, GcPolicy, GcReport, HistoryEntry, LogLevel, MAX_FRAME_BYTES,
-    RenderOptions, Snapshot, SnapshotStore, StoreError, TargetDescriptor, denylist, diff_snapshots,
-    diff_text_lines, render_diff, render_json, render_text,
+    MetricsAggregator, MetricsFollowConfig, MetricsSection, RenderOptions, SectionMask, Snapshot,
+    SnapshotStore, StoreError, TargetDescriptor, denylist, diff_snapshots, diff_text_lines,
+    format_bytes, redact_snapshot, redact_text, render_diff, render_json, render_text,
 };
 use appsnap_mcp::{McpBackend, McpError, serve_stdio};
-use appsnap_native::{ChildLogBuffer, spawn_managed_child_with_sinks};
+use appsnap_native::{
+    ChildLogBuffer, DEFAULT_METRICS_INTERVAL_MS, FollowMetricsOptions, ManagedChild,
+    OsProcessSampler, ProcessTreeSampler, collect_metrics_window, follow_metrics_for_pid,
+    spawn_managed_child_with_sinks,
+};
 use serde_json::json;
 use thiserror::Error;
 
 use crate::cli::{
-    CaptureArgs, Cli, Command, DiffArgs, GcArgs, HistoryArgs, RunArgs, SeeArgs, TargetsArgs,
-    parse_cdp_ports, parse_sections_arg,
+    CaptureArgs, Cli, Command, DiffArgs, GcArgs, HistoryArgs, MetricsArgs, RunArgs, SeeArgs,
+    TargetsArgs, parse_cdp_ports, parse_sections_arg,
 };
-use crate::router::{AppSnapBackend, ManagedChildCapture};
+use crate::router::{AppSnapBackend, ManagedChildCapture, resolve_metrics_target};
 
 type TeeSink = Option<Box<dyn io::Write + Send>>;
 
@@ -72,6 +77,7 @@ pub fn execute_with_writer<W: io::Write>(cli: Cli, writer: &mut W) -> Result<(),
         Command::Run(args) => cmd_run(args, &backend, &store, writer),
         Command::History(args) => cmd_history(args, &store, writer),
         Command::Gc(args) => cmd_gc(args, &store, writer),
+        Command::Metrics(args) => cmd_metrics(args, writer),
         Command::Mcp => {
             serve_stdio(&backend, &store)?;
             Ok(())
@@ -350,14 +356,16 @@ fn cmd_run<W: io::Write>(
     )?;
     let child_pid = child.pid();
 
-    let (alive, exit_code) = if args.watch_ms > 0 {
-        match child.wait_timeout(Duration::from_millis(args.watch_ms))? {
-            Some(status) => (false, status.code()),
-            None => (true, None),
-        }
+    let (alive, exit_code, sampled_metrics) = if args.watch_ms > 0 {
+        wait_child_with_metrics(
+            &mut child,
+            child_pid,
+            Duration::from_millis(args.watch_ms),
+            options.sections.metrics,
+        )?
     } else {
         let status = child.wait()?;
-        (false, status.code())
+        (false, status.code(), None)
     };
 
     let capture_result = backend.capture_managed_child(ManagedChildCapture {
@@ -368,6 +376,7 @@ fn cmd_run<W: io::Write>(
         cdp_endpoint: args.cdp.as_deref(),
         allow_remote_cdp: args.allow_remote_cdp,
         child_logs: buffer,
+        metrics: sampled_metrics,
         options: &options,
     });
 
@@ -474,6 +483,116 @@ fn cmd_gc<W: io::Write>(
     Ok(())
 }
 
+fn cmd_metrics<W: io::Write>(args: MetricsArgs, writer: &mut W) -> Result<(), CliError> {
+    let resolved = resolve_metrics_target(args.target.as_deref(), args.pid)?;
+    let meta = resolved.to_target_meta();
+    denylist::check_target_meta(&meta)?;
+
+    let config = metrics_config_from_args(&args);
+
+    if args.follow {
+        let follow_opts = FollowMetricsOptions {
+            label: redact_text(&meta.label),
+            pid: resolved.pid,
+            interval: Duration::from_millis(args.interval_ms),
+            duration: (args.duration_ms > 0).then(|| Duration::from_millis(args.duration_ms)),
+            json: args.json,
+            config,
+        };
+        follow_metrics_for_pid(&follow_opts, writer)?;
+        return Ok(());
+    }
+
+    let mut sampler = OsProcessSampler::new(resolved.pid);
+    let section = collect_metrics_window(&mut sampler, args.watch_ms, args.interval_ms, &config)?;
+    let mut snapshot = Snapshot::now(meta);
+    if let Some(cur) = &section.current {
+        snapshot.target.memory_bytes = Some(cur.memory_bytes);
+    }
+    snapshot.metrics = section;
+    redact_snapshot(&mut snapshot);
+
+    if args.json {
+        writeln!(writer, "{}", render_json(&snapshot, true)?)?;
+    } else {
+        let render_opts = RenderOptions {
+            sections: SectionMask {
+                metrics: true,
+                ..SectionMask::none()
+            },
+            budget_chars: None,
+            ..RenderOptions::default()
+        };
+        writeln!(writer, "{}", render_text(&snapshot, &render_opts))?;
+    }
+    Ok(())
+}
+
+fn metrics_config_from_args(args: &MetricsArgs) -> MetricsFollowConfig {
+    let cpu_pin_tenths = args.cpu_pin_pct.saturating_mul(10);
+    let cpu_recover_tenths = cpu_pin_tenths.saturating_mul(2) / 3;
+    MetricsFollowConfig {
+        window_ms: args.window_ms,
+        memory_rise_pct: args.mem_rise_pct,
+        cpu_pin_tenths,
+        cpu_recover_tenths,
+        ..MetricsFollowConfig::default()
+    }
+}
+
+fn wait_child_with_metrics(
+    child: &mut ManagedChild,
+    child_pid: u32,
+    timeout: Duration,
+    collect_metrics: bool,
+) -> Result<(bool, Option<i32>, Option<MetricsSection>), CliError> {
+    if !collect_metrics {
+        return match child.wait_timeout(timeout)? {
+            Some(status) => Ok((false, status.code(), None)),
+            None => Ok((true, None, None)),
+        };
+    }
+
+    let start = Instant::now();
+    let deadline = start + timeout;
+    let sample_interval = Duration::from_millis(DEFAULT_METRICS_INTERVAL_MS.min(200));
+    let mut sampler = OsProcessSampler::new(child_pid);
+    let mut agg = MetricsAggregator::default();
+    let mut next_sample_at = start;
+    let mut any_sample = false;
+
+    loop {
+        if let Some(status) = child.try_wait()? {
+            child.join_io();
+            let metrics = any_sample.then(|| agg.finish());
+            return Ok((false, status.code(), metrics));
+        }
+
+        let now = Instant::now();
+        if now >= next_sample_at {
+            let elapsed_ms = start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+            match sampler.sample(elapsed_ms) {
+                Ok(sample) => {
+                    agg.push(sample);
+                    any_sample = true;
+                }
+                Err(err @ CollectorError::DeniedTarget { .. }) => return Err(err.into()),
+                Err(_) => {}
+            }
+            next_sample_at = now + sample_interval;
+        }
+
+        if now >= deadline {
+            let metrics = any_sample.then(|| agg.finish());
+            return Ok((true, None, metrics));
+        }
+
+        let remaining = deadline.saturating_duration_since(now);
+        let until_sample = next_sample_at.saturating_duration_since(now);
+        std::thread::sleep(remaining.min(until_sample).min(Duration::from_millis(25)));
+    }
+}
+
 fn format_targets_text(targets: &[TargetDescriptor]) -> String {
     if targets.is_empty() {
         return "(no targets found; try `appsnap see --pid <PID>`, `--cdp <ENDPOINT>`, `--log <PATH>`, or `--storage-dir <DIR>`)".to_string();
@@ -559,9 +678,18 @@ fn build_one_line_summary(snapshot: &Snapshot, id: &str, size_bytes: u64) -> Str
     let storage_count = snapshot.storage.items.len();
 
     let mut line = format!(
-        "\"{}\" ({}) | ui={ui_count} logs={log_count} ({err_count} err) net={req_count} ({fail_count} fail, {sock_count} sock) storage={storage_count} | id={id} ({size_bytes}B)",
+        "\"{}\" ({}) | ui={ui_count} logs={log_count} ({err_count} err) net={req_count} ({fail_count} fail, {sock_count} sock) storage={storage_count}",
         snapshot.target.label, snapshot.target.kind
     );
+    if let Some(cur) = &snapshot.metrics.current {
+        let _ = write!(
+            line,
+            " metrics=(mem={}, sock={})",
+            format_bytes(cur.memory_bytes),
+            cur.open_sockets
+        );
+    }
+    let _ = write!(line, " | id={id} ({size_bytes}B)");
     if !snapshot.redacted {
         line.push_str(" | [WARNING: redaction disabled]");
     }
@@ -884,5 +1012,55 @@ mod tests {
         assert_eq!(fs::read(&out).unwrap(), b"first");
         write_output_file_atomic(&out, b"second").unwrap();
         assert_eq!(fs::read(&out).unwrap(), b"second");
+    }
+
+    #[test]
+    fn metrics_config_scales_cpu_recovery_hysteresis_with_custom_threshold() {
+        use appsnap_core::{MetricsAlertKind, MetricsFollowTracker, ProcessMetricsSample};
+
+        let default_args = MetricsArgs {
+            target: None,
+            pid: Some(1234),
+            follow: true,
+            watch_ms: 0,
+            interval_ms: 500,
+            duration_ms: 0,
+            window_ms: 10_000,
+            mem_rise_pct: 30,
+            cpu_pin_pct: 90,
+            json: false,
+        };
+        let default_cfg = metrics_config_from_args(&default_args);
+        assert_eq!(default_cfg.cpu_pin_tenths, 900);
+        assert_eq!(default_cfg.cpu_recover_tenths, 600);
+
+        let custom_args = MetricsArgs {
+            cpu_pin_pct: 50,
+            ..default_args
+        };
+        let custom_cfg = metrics_config_from_args(&custom_args);
+        assert_eq!(custom_cfg.cpu_pin_tenths, 500);
+        assert_eq!(custom_cfg.cpu_recover_tenths, 333);
+        assert!(custom_cfg.cpu_recover_tenths < custom_cfg.cpu_pin_tenths);
+
+        // Verify no pin/recover flapping around custom threshold (55% -> 45% -> 55% -> 20%).
+        let mut tracker = MetricsFollowTracker::new(custom_cfg);
+        let mut kinds = Vec::new();
+        for (i, &cpu) in [520, 540, 560, 450, 450, 550, 200, 200].iter().enumerate() {
+            let alerts = tracker.push(ProcessMetricsSample {
+                timestamp_ms: (i as u64) * 500,
+                process_count: 1,
+                cpu_pct_tenths: Some(cpu),
+                memory_bytes: 10 * 1024 * 1024,
+                handles: Some(50),
+                threads: Some(4),
+                open_sockets: 0,
+            });
+            kinds.extend(alerts.into_iter().map(|a| a.kind));
+        }
+        assert_eq!(
+            kinds,
+            vec![MetricsAlertKind::CpuPinned, MetricsAlertKind::CpuRecovered]
+        );
     }
 }

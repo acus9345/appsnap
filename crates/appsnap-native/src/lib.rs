@@ -11,6 +11,7 @@
 
 pub mod collector;
 pub mod logs;
+pub mod metrics;
 pub mod network;
 pub mod process;
 pub mod sqlite;
@@ -22,6 +23,11 @@ pub use collector::{NativeCollector, NativeTarget};
 pub use logs::{
     ChildLogBuffer, DEFAULT_LOG_TAIL_BYTES, ManagedChild, collect_log_files, parse_log_line,
     spawn_managed_child, spawn_managed_child_with_sinks, tail_log_file,
+};
+pub use metrics::{
+    DEFAULT_METRICS_INTERVAL_MS, FollowMetricsOptions, OsProcessSampler, ProcessTreeSampler,
+    collect_metrics_for_pid, collect_metrics_window, compute_watch_step_ms, follow_metrics_for_pid,
+    follow_metrics_with_sampler,
 };
 pub use network::{collect_all_sockets_filtered, collect_sockets_for_pids, filter_sockets};
 pub use process::{

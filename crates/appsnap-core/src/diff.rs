@@ -5,12 +5,12 @@ use std::collections::{BTreeMap, HashMap};
 use serde::{Deserialize, Serialize};
 
 use crate::model::{
-    LogEntry, MAX_VALUE_RENDER_CHARS, NetRequest, SectionMask, Snapshot, SocketEntry, StorageItem,
-    StorageKind, UiNode,
+    LogEntry, MAX_VALUE_RENDER_CHARS, MetricsSection, NetRequest, SectionMask, Snapshot,
+    SocketEntry, StorageItem, StorageKind, UiNode,
 };
 use crate::render::{
-    format_log_entry, format_net_request, format_socket, format_storage_item, format_ui_node,
-    sanitize_inline,
+    format_bytes, format_log_entry, format_net_request, format_socket, format_storage_item,
+    format_ui_node, sanitize_inline,
 };
 
 /// Kind of change represented by a single diff line.
@@ -53,6 +53,8 @@ pub struct SnapshotDiff {
     pub network: Vec<DiffLine>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub storage: Vec<DiffLine>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub metrics: Vec<DiffLine>,
 }
 
 impl SnapshotDiff {
@@ -64,6 +66,7 @@ impl SnapshotDiff {
             && self.logs.is_empty()
             && self.network.is_empty()
             && self.storage.is_empty()
+            && self.metrics.is_empty()
     }
 }
 
@@ -97,6 +100,9 @@ pub fn diff_snapshots(old: &Snapshot, new: &Snapshot, sections: SectionMask) -> 
     }
     if sections.storage {
         diff_storage(&old.storage.items, &new.storage.items, &mut diff.storage);
+    }
+    if sections.metrics {
+        diff_metrics(&old.metrics, &new.metrics, &mut diff.metrics);
     }
 
     diff
@@ -451,6 +457,110 @@ fn diff_storage(old_items: &[StorageItem], new_items: &[StorageItem], out: &mut 
     }
 }
 
+fn diff_metrics(old: &MetricsSection, new: &MetricsSection, out: &mut Vec<DiffLine>) {
+    if old == new {
+        return;
+    }
+
+    for alert in &old.alerts {
+        if !new.alerts.iter().any(|a| a.message == alert.message) {
+            out.push(DiffLine {
+                kind: DiffKind::Removed,
+                text: format!(
+                    "! {}",
+                    sanitize_inline(&alert.message, MAX_VALUE_RENDER_CHARS)
+                ),
+            });
+        }
+    }
+    for alert in &new.alerts {
+        if !old.alerts.iter().any(|a| a.message == alert.message) {
+            out.push(DiffLine {
+                kind: DiffKind::Added,
+                text: format!(
+                    "! {}",
+                    sanitize_inline(&alert.message, MAX_VALUE_RENDER_CHARS)
+                ),
+            });
+        }
+    }
+
+    match (&old.current, &new.current) {
+        (None, None) => {}
+        (None, Some(cur)) => out.push(DiffLine {
+            kind: DiffKind::Added,
+            text: crate::metrics::format_sample_summary(cur),
+        }),
+        (Some(cur), None) => out.push(DiffLine {
+            kind: DiffKind::Removed,
+            text: crate::metrics::format_sample_summary(cur),
+        }),
+        (Some(a), Some(b)) => {
+            if a.process_count != b.process_count {
+                out.push(DiffLine {
+                    kind: DiffKind::Changed,
+                    text: format!("procs: {} -> {}", a.process_count, b.process_count),
+                });
+            }
+            if significant_change(a.memory_bytes, b.memory_bytes, 10, 512 * 1024) {
+                out.push(DiffLine {
+                    kind: DiffKind::Changed,
+                    text: format!(
+                        "mem: {} -> {}",
+                        format_bytes(a.memory_bytes),
+                        format_bytes(b.memory_bytes)
+                    ),
+                });
+            }
+            if let (Some(c1), Some(c2)) = (a.cpu_pct_tenths, b.cpu_pct_tenths)
+                && c1.abs_diff(c2) >= 200
+            {
+                out.push(DiffLine {
+                    kind: DiffKind::Changed,
+                    text: format!(
+                        "cpu: {:.1}% -> {:.1}%",
+                        f64::from(c1) / 10.0,
+                        f64::from(c2) / 10.0
+                    ),
+                });
+            }
+            if let (Some(h1), Some(h2)) = (a.handles, b.handles)
+                && significant_change(h1, h2, 20, 20)
+            {
+                out.push(DiffLine {
+                    kind: DiffKind::Changed,
+                    text: format!("handles: {h1} -> {h2}"),
+                });
+            }
+            if let (Some(t1), Some(t2)) = (a.threads, b.threads)
+                && significant_change(u64::from(t1), u64::from(t2), 20, 5)
+            {
+                out.push(DiffLine {
+                    kind: DiffKind::Changed,
+                    text: format!("threads: {t1} -> {t2}"),
+                });
+            }
+            if significant_change(u64::from(a.open_sockets), u64::from(b.open_sockets), 20, 5) {
+                out.push(DiffLine {
+                    kind: DiffKind::Changed,
+                    text: format!("sockets: {} -> {}", a.open_sockets, b.open_sockets),
+                });
+            }
+        }
+    }
+}
+
+fn significant_change(old_val: u64, new_val: u64, pct: u64, min_abs: u64) -> bool {
+    let diff = old_val.abs_diff(new_val);
+    if diff < min_abs {
+        return false;
+    }
+    if old_val == 0 {
+        return true;
+    }
+    (u128::from(diff) * 100) >= (u128::from(old_val) * u128::from(pct))
+}
+
 /// Renders a `SnapshotDiff` to compact `+`/`-`/`~` text, or `"unchanged"` when
 /// there are no changes.
 #[must_use]
@@ -459,12 +569,13 @@ pub fn render_diff(diff: &SnapshotDiff, budget_chars: Option<usize>) -> String {
         return "unchanged".to_string();
     }
 
-    let sections: [(&str, &[DiffLine]); 5] = [
+    let sections: [(&str, &[DiffLine]); 6] = [
         ("meta", &diff.meta),
         ("ui", &diff.ui),
         ("logs", &diff.logs),
         ("network", &diff.network),
         ("storage", &diff.storage),
+        ("metrics", &diff.metrics),
     ];
 
     let mut out = String::new();

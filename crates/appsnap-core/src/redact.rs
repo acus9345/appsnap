@@ -323,6 +323,10 @@ pub fn redact_snapshot(snapshot: &mut Snapshot) {
         }
     }
 
+    for alert in &mut snapshot.metrics.alerts {
+        alert.message = redact_text(&alert.message);
+    }
+
     for warn in &mut snapshot.warnings {
         *warn = redact_text(warn);
     }

@@ -52,6 +52,9 @@ pub enum Command {
     /// Prune old or oversized snapshots from the local store.
     Gc(GcArgs),
 
+    /// Sample or follow process-tree metrics (`[metrics]`), reporting meaningful changes.
+    Metrics(MetricsArgs),
+
     /// Start the stdio JSON-RPC 2.0 MCP server (`appsnap_targets`, `appsnap_see`, `appsnap_capture`, `appsnap_diff`).
     Mcp,
 }
@@ -82,7 +85,7 @@ pub struct CaptureFlags {
     #[arg(long = "storage-dir", value_name = "PATH")]
     pub storage_dirs: Vec<PathBuf>,
 
-    /// Comma-separated sections to capture (`ui,logs,network,storage` or `all`).
+    /// Comma-separated sections to capture (`ui,logs,network,storage,metrics` or `all`).
     #[arg(long = "sections", alias = "section", value_name = "LIST")]
     pub sections: Vec<String>,
 
@@ -196,7 +199,7 @@ pub struct DiffArgs {
     /// Newer snapshot ID or path to a saved `.json`/`.txt` snapshot.
     pub new: String,
 
-    /// Comma-separated sections to compare (`ui,logs,network,storage` or `all`).
+    /// Comma-separated sections to compare (`ui,logs,network,storage,metrics` or `all`).
     #[arg(long = "sections", alias = "section", value_name = "LIST")]
     pub sections: Vec<String>,
 
@@ -259,7 +262,7 @@ pub struct RunArgs {
     #[arg(long = "storage-dir", value_name = "PATH")]
     pub storage_dirs: Vec<PathBuf>,
 
-    /// Comma-separated sections to capture (`ui,logs,network,storage` or `all`).
+    /// Comma-separated sections to capture (`ui,logs,network,storage,metrics` or `all`).
     #[arg(long = "sections", alias = "section", value_name = "LIST")]
     pub sections: Vec<String>,
 
@@ -332,6 +335,68 @@ pub struct GcArgs {
     pub max_mb: u64,
 
     /// Output JSON instead of text.
+    #[arg(long = "json")]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct MetricsArgs {
+    /// Target selector: window title substring, `native:pid-<N>`, or executable name.
+    pub target: Option<String>,
+
+    /// Explicit native OS process ID.
+    #[arg(long = "pid", value_name = "PID", value_parser = parse_nonzero_u32)]
+    pub pid: Option<u32>,
+
+    /// Follow mode: continuously sample and report only meaningful changes (not every sample).
+    #[arg(long = "follow")]
+    pub follow: bool,
+
+    /// Sampling window in milliseconds for snapshot min/max (non-follow mode).
+    #[arg(long = "watch", default_value_t = 0, value_name = "MS")]
+    pub watch_ms: u64,
+
+    /// Sampling interval in milliseconds (used with `--watch` or `--follow`).
+    #[arg(
+        long = "interval",
+        default_value_t = appsnap_native::DEFAULT_METRICS_INTERVAL_MS,
+        value_name = "MS",
+        value_parser = parse_nonzero_u64
+    )]
+    pub interval_ms: u64,
+
+    /// Maximum follow-mode duration in milliseconds (`0` runs until target exits or Ctrl+C).
+    #[arg(long = "duration", default_value_t = 0, value_name = "MS")]
+    pub duration_ms: u64,
+
+    /// Sliding trend window in milliseconds for leak/spike detection.
+    #[arg(
+        long = "window",
+        default_value_t = 10_000,
+        value_name = "MS",
+        value_parser = parse_nonzero_u64
+    )]
+    pub window_ms: u64,
+
+    /// Memory rise threshold percentage within `--window` to emit `memory rising`.
+    #[arg(
+        long = "mem-pct",
+        default_value_t = 30,
+        value_name = "PCT",
+        value_parser = parse_nonzero_u32
+    )]
+    pub mem_rise_pct: u32,
+
+    /// CPU percentage threshold above which sustained load emits `cpu pinned`.
+    #[arg(
+        long = "cpu-pct",
+        default_value_t = 90,
+        value_name = "PCT",
+        value_parser = parse_nonzero_u32
+    )]
+    pub cpu_pin_pct: u32,
+
+    /// Output JSON (or newline-delimited JSON objects in `--follow` mode).
     #[arg(long = "json")]
     pub json: bool,
 }

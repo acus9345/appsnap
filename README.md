@@ -1,14 +1,16 @@
 # appsnap
 
-Capture a running app's whole state (**UI tree, logs, network, storage**) as one compact, redacted, diffable text file an AI agent can read. Standalone Rust CLI and stdio MCP server for Windows and loopback CDP targets.
+English | [繁體中文](README_zh.md)
+
+Capture a running app's whole state (**UI tree, logs, network, storage, metrics**) as one compact, redacted, diffable text file an AI agent can read. Standalone Rust CLI and stdio MCP server for Windows and loopback CDP targets.
 
 ## Architecture
 
 | Crate | Purpose |
 | :--- | :--- |
-| `crates/appsnap-core` | Shared `Snapshot` IR, `Collector` trait, ADR-006 denylist, default-on secret redactor, char-budgeted `.appsnap.txt` renderer, structured diff engine, and `~/.appsnap` store/GC. |
+| `crates/appsnap-core` | Shared `Snapshot` IR, `Collector` trait, metrics trend detector, ADR-006 denylist, default-on secret redactor, char-budgeted `.appsnap.txt` renderer, structured diff engine, and `~/.appsnap` store/GC. |
 | `crates/appsnap-cdp` | Pure-Rust loopback Chrome DevTools Protocol client (HTTP `/json/list` & `/json/version` discovery + RFC 6455 WebSocket + JSON-RPC 2.0) collecting AX/DOM UI, console/pageerror logs, resource timing + live network events, and browser storage (`localStorage`, `sessionStorage`, cookies, IndexedDB, Cache Storage). |
-| `crates/appsnap-native` | Background-only, read-only Windows collectors: top-level window/process discovery, `--remote-debugging-port` detection, COM UI Automation tree, IP Helper TCP/UDP sockets, read-only log file tailing + `appsnap run` stdout/stderr tee, and read-only storage/SQLite-WAL inspection. |
+| `crates/appsnap-native` | Background-only, read-only Windows collectors: top-level window/process discovery, `--remote-debugging-port` detection, COM UI Automation tree, IP Helper TCP/UDP sockets, process-tree metrics (CPU, memory, handles, threads, sockets), read-only log file tailing + `appsnap run` stdout/stderr tee, and read-only storage/SQLite-WAL inspection. |
 | `crates/appsnap-mcp` | Stdio JSON-RPC 2.0 MCP server (`appsnap_targets`, `appsnap_see`, `appsnap_capture`, `appsnap_diff`) supporting NDJSON and `Content-Length` framing. |
 | `crates/appsnap` | `clap` CLI binary (`appsnap`) and shared hybrid target router (`cdp`, `native`, `cdp+native`, and log/storage-only captures). |
 
@@ -33,7 +35,7 @@ appsnap targets [--cdp <port>...] [--timeout <ms>] [--json]
 # Capture a target and print compact budgeted .appsnap.txt (default 12,000 chars)
 appsnap see [target] [--cdp <endpoint>] [--allow-remote-cdp] [--pid <pid>]
             [--log <path>...] [--storage-dir <path>...]
-            [--sections ui,logs,network,storage] [--watch <ms>] [--timeout <ms>]
+            [--sections ui,logs,network,storage,metrics] [--watch <ms>] [--timeout <ms>]
             [--budget <chars>] [--full] [--diff] [--save] [--out <path>]
             [--json] [--bodies] [--no-redact]
 
@@ -52,6 +54,11 @@ appsnap run [--out <path>] [--watch <ms>] [--cdp <endpoint>] [--log <path>...]
 appsnap history [n] [--json]
 appsnap gc [--days 7] [--max-mb 200] [--json]
 
+# Sample process-tree metrics, or follow and print only meaningful changes
+appsnap metrics [target] [--pid <pid>] [--watch <ms>] [--follow]
+                [--interval <ms>] [--duration <ms>] [--window <ms>]
+                [--mem-pct <pct>] [--cpu-pct <pct>] [--json]
+
 # Start the stdio MCP server
 appsnap mcp
 ```
@@ -62,6 +69,31 @@ appsnap mcp
 - **Native desktop / process:** window title substring, executable name, `native:pid-<N>`, or `--pid <pid>`.
 - **Automatic hybrid (`cdp+native`):** when a resolved native process (or `--pid`) exposes `--remote-debugging-port=<N>` in its command line, `appsnap` automatically runs `CdpCollector` for rich web UI/logs/network/storage alongside `NativeCollector` (with UIA skipped) for PID, memory, OS TCP/UDP sockets, and local log/storage paths. You can also combine `--cdp` and `--pid` explicitly.
 - **Log / storage only:** pass `--log <path>` and/or `--storage-dir <path>` without a live target to inspect files and SQLite databases read-only.
+
+### Metrics
+
+`[metrics]` covers the target's process tree: CPU, memory, handles, threads, and open sockets. With `--watch <ms>`, it shows current values plus min/max over the window.
+
+`appsnap metrics --follow` prints a baseline line, then only these changes: `memory rising`, `cpu pinned`, `cpu recovered`, `handles rising`, `threads rising`, `sockets rising`.
+
+| Flag | Default | Meaning |
+| :--- | :--- | :--- |
+| `--watch <ms>` | `0` | Sampling window for min/max (non-follow mode). |
+| `--follow` | off | Sample until the target exits, `--duration`, or Ctrl+C. |
+| `--interval <ms>` | `500` | Time between samples. |
+| `--duration <ms>` | `0` | Follow time limit; `0` means no limit. |
+| `--window <ms>` | `10000` | Trend window for rise detection. |
+| `--mem-pct <pct>` | `30` | Memory rise within `--window` that emits `memory rising`. |
+| `--cpu-pct <pct>` | `90` | Sustained CPU that emits `cpu pinned`. |
+| `--json` | off | JSON output; NDJSON (`baseline` / `alert` / `exited` events) with `--follow`. |
+
+```text
+# appsnap metrics --follow | target: "worker.exe" | pid: 7316 | baseline: mem=34.1MB handles=355 threads=11 sockets=0
+08:52:39.434 [metrics] memory rising: 34.1MB -> 50.0MB (+46% in 864ms)
+08:52:48.936 [metrics] cpu pinned: 91.4% (3 samples / 576ms)
+08:52:50.081 [metrics] cpu recovered: 0.0%
+# target exited (pid 7316)
+```
 
 ## Sample `.appsnap.txt`
 
@@ -97,6 +129,10 @@ ls  auth_token = <REDACTED:jwt>
 ss  draft_search = "ORD-99"
 ck  session_id = <REDACTED> (HttpOnly, SameSite=Lax, domain=localhost)
 idb acme-cache: orders(128), products(42)
+
+[metrics] (4 samples / 1.5s, procs=3)
+cpu=2.1% (min 0.0%, max 6.3%) mem=142.0MB (min 141.2MB, max 142.4MB)
+handles=553 (min 553, max 553) threads=15 (min 15, max 15) sockets=2 (min 2, max 2)
 ```
 
 When rendered output exceeds `--budget` (default `12000` chars), space is allocated proportionally across enabled sections while prioritizing alerts/focused UI controls, `ERR`/`WRN` logs, failed HTTP requests, listening sockets, and storage headers.
@@ -104,8 +140,8 @@ When rendered output exceeds `--budget` (default `12000` chars), space is alloca
 ## Safety, Privacy & Defaults
 
 - **Secret redaction (ON by default):** Redacts sensitive key names (`token`, `secret`, `password`, `auth`, `session`, `cookie`, `jwt`, `api_key`, `bearer`, `credential`, `private_key`, etc.), HTTP headers (`Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key`), password UI inputs, and token value patterns (JWTs, `Bearer`/`Basic` credentials, `sk-`, `ghp_`, `github_pat_`, `AIza`, `AKIA`, `xox*-`). Passing `--no-redact` disables value redaction and stamps `[WARNING: redaction disabled]` in the snapshot header.
-- **ADR-006 denylist (hard-coded, non-overridable):** Refuses inspection, discovery, socket scanning, log/storage reading, and `appsnap run` execution for `sing-box.exe`, `singbox-watch.exe`, `proxy-tray.exe`, and paths under `Tools\sing-box` or `Tools\singbox-watch`.
-- **ADR-008 background-only, read-only native capture:** Never calls `SetForegroundWindow`, never changes window focus, never injects input, and opens files and SQLite databases (including `-wal` overlays) strictly read-only without creating `-shm`/`-wal` sidecars.
+- **ADR-006 denylist (hard-coded, non-overridable):** Refuses inspection, discovery, socket scanning, metrics sampling, log/storage reading, and `appsnap run` execution for `sing-box.exe`, `singbox-watch.exe`, `proxy-tray.exe`, and paths under `Tools\sing-box` or `Tools\singbox-watch`.
+- **ADR-008 background-only, read-only native capture:** Never calls `SetForegroundWindow`, never changes window focus, never injects input, opens processes with `PROCESS_QUERY_LIMITED_INFORMATION` only, and opens files and SQLite databases (including `-wal` overlays) strictly read-only without creating `-shm`/`-wal` sidecars.
 - **Loopback-only CDP by default:** Only `127.0.0.1`, `::1`, and `localhost` (verified after DNS resolution and on `/json/list` `webSocketDebuggerUrl`) are permitted unless `--allow-remote-cdp` is explicitly passed.
 - **Hard collector caps & GC:** Max 2,000 UI nodes, 500 log entries, 500 network requests/sockets, 500 storage items, 256-char rendered field values, 5s default per-collector timeout, and 8 MiB HTTP/WS frame cap. Local snapshots in `~/.appsnap/snapshots/` auto-prune at 7 days / 200 MiB (configurable via `appsnap gc`).
 
@@ -126,6 +162,6 @@ Add `appsnap mcp` as a stdio MCP server in your MCP client configuration:
 
 Exposed tools:
 - `appsnap_targets` — list discoverable CDP and native targets (ADR-006 filtered).
-- `appsnap_see` — capture and return compact budgeted text (or JSON / diff against the latest saved snapshot).
+- `appsnap_see` — capture and return compact budgeted text (or JSON / diff against the latest saved snapshot). `sections` accepts `metrics`.
 - `appsnap_capture` — capture, persist `.json` + `.txt` into the local store, and return file paths + 1-line summary.
 - `appsnap_diff` — diff two saved snapshots by ID or `.json`/`.txt` file path.

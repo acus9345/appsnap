@@ -9,7 +9,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use appsnap_core::{CollectorError, MAX_NETWORK_ENTRIES, SocketEntry};
 
-use crate::process::denied_process_pids;
+use crate::process::{denied_process_pids, partition_pids_by_denylist};
 
 /// Filters, deduplicates, deterministically sorts (listening sockets first), and
 /// caps `entries` to `MAX_NETWORK_ENTRIES`, always excluding `denied_pids`.
@@ -72,12 +72,7 @@ pub fn collect_sockets_for_pids(target_pids: &[u32]) -> Result<Vec<SocketEntry>,
     if target_pids.is_empty() {
         return Ok(Vec::new());
     }
-    let denied = denied_process_pids();
-    let allowed: HashSet<u32> = target_pids
-        .iter()
-        .copied()
-        .filter(|pid| !denied.contains(pid))
-        .collect();
+    let (allowed, denied) = partition_pids_by_denylist(target_pids);
     if allowed.is_empty() {
         return Ok(Vec::new());
     }

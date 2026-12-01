@@ -4,9 +4,10 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
+use crate::metrics::format_duration_ms;
 use crate::model::{
-    DEFAULT_BUDGET_CHARS, LogEntry, LogLevel, MAX_VALUE_RENDER_CHARS, NetRequest, SectionMask,
-    Snapshot, SocketEntry, StorageItem, StorageKind, UiNode,
+    DEFAULT_BUDGET_CHARS, LogEntry, LogLevel, MAX_VALUE_RENDER_CHARS, MetricsSection, NetRequest,
+    SectionMask, Snapshot, SocketEntry, StorageItem, StorageKind, UiNode,
 };
 
 /// Options controlling text rendering of a `Snapshot`.
@@ -176,6 +177,12 @@ enum SectionHeaderKind {
         total: usize,
         counts: Vec<(&'static str, usize)>,
     },
+    Metrics {
+        sample_count: usize,
+        window_ms: u64,
+        process_count: u32,
+        alert_count: usize,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -257,6 +264,30 @@ impl SectionBlock {
                         format!("[storage] ({summary}; {shown}/{total} shown)")
                     } else {
                         format!("[storage] ({summary})")
+                    }
+                }
+            }
+            SectionHeaderKind::Metrics {
+                sample_count,
+                window_ms,
+                process_count,
+                alert_count,
+            } => {
+                if *sample_count == 0 {
+                    "[metrics] (empty)".to_string()
+                } else {
+                    let alert_suffix = match *alert_count {
+                        0 => String::new(),
+                        1 => ", 1 alert".to_string(),
+                        n => format!(", {n} alerts"),
+                    };
+                    if *sample_count == 1 {
+                        format!("[metrics] (1 sample, procs={process_count}{alert_suffix})")
+                    } else {
+                        format!(
+                            "[metrics] ({sample_count} samples / {}, procs={process_count}{alert_suffix})",
+                            format_duration_ms(*window_ms)
+                        )
                     }
                 }
             }
@@ -540,6 +571,29 @@ fn build_section_blocks(snapshot: &Snapshot, opts: &RenderOptions) -> Vec<Sectio
         ));
     }
 
+    if opts.sections.metrics && (!snapshot.metrics.is_empty() || opts.sections.enabled_count() == 1)
+    {
+        let items = build_metrics_items(&snapshot.metrics, max_val);
+        let total = items.len();
+        let process_count = snapshot
+            .metrics
+            .current
+            .as_ref()
+            .map_or(0, |c| c.process_count);
+        blocks.push(SectionBlock::new(
+            "metrics",
+            SectionHeaderKind::Metrics {
+                sample_count: snapshot.metrics.sample_count,
+                window_ms: snapshot.metrics.window_ms,
+                process_count,
+                alert_count: snapshot.metrics.alerts.len(),
+            },
+            items,
+            total,
+            false,
+        ));
+    }
+
     blocks
 }
 
@@ -760,6 +814,108 @@ pub(crate) fn format_storage_item(item: &StorageItem, max_val: usize) -> String 
     line
 }
 
+fn build_metrics_items(metrics: &MetricsSection, max_val: usize) -> Vec<SectionItem> {
+    let mut items = Vec::new();
+    for (idx, alert) in metrics.alerts.iter().enumerate() {
+        let line = format!("! {}", sanitize_inline(&alert.message, max_val));
+        let chars = line.chars().count();
+        items.push(SectionItem {
+            order: idx,
+            priority: 0,
+            tie_break: idx,
+            line,
+            chars,
+        });
+    }
+
+    if let Some(cur) = &metrics.current {
+        let range = if metrics.sample_count > 1 {
+            metrics.min.as_ref().zip(metrics.max.as_ref())
+        } else {
+            None
+        };
+
+        let mut line1_parts = Vec::new();
+        if let Some(cpu) = cur.cpu_pct_tenths {
+            let mut part = format!("cpu={:.1}%", f64::from(cpu) / 10.0);
+            if let Some((min, max)) = range
+                && let (Some(lo), Some(hi)) = (min.cpu_pct_tenths, max.cpu_pct_tenths)
+            {
+                let _ = write!(
+                    part,
+                    " (min {:.1}%, max {:.1}%)",
+                    f64::from(lo) / 10.0,
+                    f64::from(hi) / 10.0
+                );
+            }
+            line1_parts.push(part);
+        }
+
+        let mut mem_part = format!("mem={}", format_bytes(cur.memory_bytes));
+        if let Some((min, max)) = range {
+            let _ = write!(
+                mem_part,
+                " (min {}, max {})",
+                format_bytes(min.memory_bytes),
+                format_bytes(max.memory_bytes)
+            );
+        }
+        line1_parts.push(mem_part);
+
+        let mut line2_parts = Vec::new();
+        if let Some(handles) = cur.handles {
+            let mut part = format!("handles={handles}");
+            if let Some((min, max)) = range
+                && let (Some(lo), Some(hi)) = (min.handles, max.handles)
+            {
+                let _ = write!(part, " (min {lo}, max {hi})");
+            }
+            line2_parts.push(part);
+        }
+        if let Some(threads) = cur.threads {
+            let mut part = format!("threads={threads}");
+            if let Some((min, max)) = range
+                && let (Some(lo), Some(hi)) = (min.threads, max.threads)
+            {
+                let _ = write!(part, " (min {lo}, max {hi})");
+            }
+            line2_parts.push(part);
+        }
+        let mut sock_part = format!("sockets={}", cur.open_sockets);
+        if let Some((min, max)) = range {
+            let _ = write!(
+                sock_part,
+                " (min {}, max {})",
+                min.open_sockets, max.open_sockets
+            );
+        }
+        line2_parts.push(sock_part);
+
+        // On single-sample captures with no range, keep all metrics on one compact line.
+        let lines = if range.is_some() {
+            vec![line1_parts.join(" "), line2_parts.join(" ")]
+        } else {
+            let mut combined = line1_parts;
+            combined.extend(line2_parts);
+            vec![combined.join(" ")]
+        };
+
+        let base_order = items.len();
+        for (i, line) in lines.into_iter().enumerate() {
+            let chars = line.chars().count();
+            items.push(SectionItem {
+                order: base_order + i,
+                priority: 1,
+                tie_break: i,
+                line,
+                chars,
+            });
+        }
+    }
+
+    items
+}
+
 fn format_value_token(value: &str, max_val: usize) -> String {
     let clean = sanitize_inline(value, max_val);
     if crate::redact::is_exact_redacted_sentinel(&clean) {
@@ -797,7 +953,9 @@ pub(crate) fn sanitize_inline(input: &str, max_chars: usize) -> String {
     }
 }
 
-fn format_bytes(bytes: u64) -> String {
+/// Formats a byte count compactly (`B`, `KB`, `MB`, `GB`).
+#[must_use]
+pub fn format_bytes(bytes: u64) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = 1024.0 * 1024.0;
     const GB: f64 = 1024.0 * 1024.0 * 1024.0;

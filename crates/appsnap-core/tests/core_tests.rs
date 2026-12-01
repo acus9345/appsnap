@@ -744,7 +744,8 @@ fn pipeline_enforces_caps_redaction_and_post_collect_denylist() {
             ui: true,
             logs: false,
             network: true,
-            storage: false
+            storage: false,
+            metrics: false,
         }
     );
     assert!(SectionMask::from_csv("bogus").is_err());
@@ -1071,6 +1072,7 @@ fn p2_diff_cookies_by_domain_path_and_render_collector_truncated_notice() {
                 logs: false,
                 network: false,
                 storage: false,
+                metrics: false,
             },
             budget_chars: None,
             ..RenderOptions::default()
@@ -1083,5 +1085,206 @@ fn p2_diff_cookies_by_domain_path_and_render_collector_truncated_notice() {
     assert!(
         rendered.contains("truncated at collector cap"),
         "missing cap notice:\n{rendered}"
+    );
+}
+
+#[test]
+fn metrics_follow_tracker_detects_memory_leak_as_single_line_and_ignores_noise() {
+    use appsnap_core::{
+        MetricsAlertKind, MetricsFollowConfig, MetricsFollowTracker, ProcessMetricsSample,
+    };
+
+    let mb = 1024 * 1024;
+    let mut tracker = MetricsFollowTracker::new(MetricsFollowConfig::default());
+    let mut alerts = Vec::new();
+
+    // 20 samples ramping steadily from 10 MB -> 20 MB over 9.5s (10s window).
+    for i in 0..20u64 {
+        let sample = ProcessMetricsSample {
+            timestamp_ms: i * 500,
+            process_count: 2,
+            cpu_pct_tenths: Some(120),
+            memory_bytes: (10 + i / 2) * mb,
+            handles: Some(100),
+            threads: Some(8),
+            open_sockets: 2,
+        };
+        alerts.extend(tracker.push(sample));
+    }
+    assert_eq!(
+        alerts.len(),
+        1,
+        "expected exactly one concise alert instead of sample stream, got: {alerts:?}"
+    );
+    assert_eq!(alerts[0].kind, MetricsAlertKind::MemoryRising);
+    assert!(
+        alerts[0].message.contains("memory rising"),
+        "unexpected alert text: {}",
+        alerts[0].message
+    );
+
+    // Oscillating memory without sustained rise must not trigger.
+    let mut osc_tracker = MetricsFollowTracker::new(MetricsFollowConfig::default());
+    let mut osc_alerts = Vec::new();
+    for (i, &m) in [10, 14, 10, 14, 10, 14].iter().enumerate() {
+        osc_alerts.extend(osc_tracker.push(ProcessMetricsSample {
+            timestamp_ms: (i as u64) * 500,
+            process_count: 1,
+            cpu_pct_tenths: Some(50),
+            memory_bytes: m * mb,
+            handles: Some(50),
+            threads: Some(4),
+            open_sockets: 1,
+        }));
+    }
+    assert!(
+        osc_alerts.is_empty(),
+        "oscillating memory should not trigger alert: {osc_alerts:?}"
+    );
+
+    // CPU pinned above 90% emits once and recovers cleanly below 60%.
+    let mut cpu_tracker = MetricsFollowTracker::new(MetricsFollowConfig::default());
+    let mut cpu_alerts = Vec::new();
+    for (i, &cpu) in [200, 920, 950, 980, 990, 970, 300, 250].iter().enumerate() {
+        cpu_alerts.extend(cpu_tracker.push(ProcessMetricsSample {
+            timestamp_ms: (i as u64) * 500,
+            process_count: 1,
+            cpu_pct_tenths: Some(cpu),
+            memory_bytes: 20 * mb,
+            handles: Some(50),
+            threads: Some(4),
+            open_sockets: 1,
+        }));
+    }
+    assert_eq!(cpu_alerts.len(), 2, "got: {cpu_alerts:?}");
+    assert_eq!(cpu_alerts[0].kind, MetricsAlertKind::CpuPinned);
+    assert!(cpu_alerts[0].message.contains("cpu pinned"));
+    assert_eq!(cpu_alerts[1].kind, MetricsAlertKind::CpuRecovered);
+}
+
+#[test]
+fn metrics_section_renders_current_minmax_alerts_and_diffs() {
+    use appsnap_core::{MetricsAggregator, MetricsFollowConfig, ProcessMetricsSample};
+
+    let mb = 1024 * 1024;
+    let mut agg = MetricsAggregator::new(MetricsFollowConfig::default());
+    for (i, &(mem, cpu, handles, threads, sock)) in [
+        (10 * mb, 100, 100, 4, 2),
+        (12 * mb, 250, 110, 6, 3),
+        (15 * mb, 400, 120, 6, 4),
+    ]
+    .iter()
+    .enumerate()
+    {
+        agg.push(ProcessMetricsSample {
+            timestamp_ms: (i as u64) * 500,
+            process_count: 2,
+            cpu_pct_tenths: Some(cpu),
+            memory_bytes: mem,
+            handles: Some(handles),
+            threads: Some(threads),
+            open_sockets: sock,
+        });
+    }
+
+    let mut snap = Snapshot::new(
+        TargetMeta {
+            label: "Worker".into(),
+            kind: TargetKind::Native,
+            pid: Some(4242),
+            ..TargetMeta::default()
+        },
+        "2026-12-01T08:00:00Z",
+    );
+    snap.metrics = agg.finish();
+    assert_eq!(snap.metrics.sample_count, 3);
+    assert!(snap.metrics.min.is_some());
+    assert!(snap.metrics.max.is_some());
+
+    let text = render_text(
+        &snap,
+        &RenderOptions {
+            sections: SectionMask {
+                metrics: true,
+                ..SectionMask::none()
+            },
+            budget_chars: None,
+            ..RenderOptions::default()
+        },
+    );
+    assert!(
+        text.contains("[metrics] (3 samples / 1.0s, procs=2, 1 alert)"),
+        "text:\n{text}"
+    );
+    let mut multi_alert_snap = snap.clone();
+    multi_alert_snap
+        .metrics
+        .alerts
+        .push(appsnap_core::MetricsAlert {
+            kind: appsnap_core::MetricsAlertKind::CpuPinned,
+            timestamp_ms: 1000,
+            message: "cpu pinned: 95.0% (3 samples / 1.0s)".into(),
+        });
+    let multi_text = render_text(
+        &multi_alert_snap,
+        &RenderOptions {
+            sections: SectionMask {
+                metrics: true,
+                ..SectionMask::none()
+            },
+            budget_chars: None,
+            ..RenderOptions::default()
+        },
+    );
+    assert!(
+        multi_text.contains("[metrics] (3 samples / 1.0s, procs=2, 2 alerts)"),
+        "multi_text:\n{multi_text}"
+    );
+    assert!(text.contains("! memory rising:"), "text:\n{text}");
+    assert!(
+        text.contains("cpu=40.0% (min 10.0%, max 40.0%)"),
+        "text:\n{text}"
+    );
+    assert!(
+        text.contains("mem=15MB (min 10MB, max 15MB)"),
+        "text:\n{text}"
+    );
+    assert!(
+        text.contains("handles=120 (min 100, max 120)"),
+        "text:\n{text}"
+    );
+    assert!(text.contains("threads=6 (min 4, max 6)"), "text:\n{text}");
+    assert!(text.contains("sockets=4 (min 2, max 4)"), "text:\n{text}");
+
+    // Minor jitter (<10% memory) reports `unchanged` in diff_snapshots.
+    let mut jitter = snap.clone();
+    if let Some(cur) = jitter.metrics.current.as_mut() {
+        cur.memory_bytes += 64 * 1024;
+    }
+    assert_eq!(
+        render_diff(&diff_snapshots(&snap, &jitter, SectionMask::all()), None),
+        "unchanged"
+    );
+
+    // Meaningful jump emits `[metrics]` delta.
+    let mut grown = snap.clone();
+    if let Some(cur) = grown.metrics.current.as_mut() {
+        cur.memory_bytes = 30 * mb;
+    }
+    let d = diff_snapshots(&snap, &grown, SectionMask::all());
+    assert!(!d.is_unchanged());
+    assert!(
+        render_diff(&d, None).contains("[metrics]"),
+        "diff:\n{}",
+        render_diff(&d, None)
+    );
+
+    // SectionMask parses `metrics`.
+    assert_eq!(
+        SectionMask::from_csv("metrics").unwrap(),
+        SectionMask {
+            metrics: true,
+            ..SectionMask::none()
+        }
     );
 }

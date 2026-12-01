@@ -8,8 +8,8 @@ use appsnap_cdp::{
     CdpCollector, CdpEndpoint, DEFAULT_CDP_PORTS, DEFAULT_PROBE_TIMEOUT_MS, discover_cdp_targets,
 };
 use appsnap_core::{
-    CaptureOptions, Collector, CollectorError, Snapshot, TargetDescriptor, TargetKind, TargetMeta,
-    denylist, filter_targets, run_collectors,
+    CaptureOptions, Collector, CollectorError, MetricsSection, Snapshot, TargetDescriptor,
+    TargetKind, TargetMeta, denylist, filter_targets, redact_text, run_collectors,
 };
 use appsnap_mcp::{CaptureRequest, McpBackend};
 use appsnap_native::{
@@ -26,6 +26,7 @@ pub struct ManagedChildCapture<'a> {
     pub cdp_endpoint: Option<&'a str>,
     pub allow_remote_cdp: bool,
     pub child_logs: ChildLogBuffer,
+    pub metrics: Option<MetricsSection>,
     pub options: &'a CaptureOptions,
 }
 
@@ -113,6 +114,7 @@ impl AppSnapBackend {
             cdp_endpoint,
             allow_remote_cdp,
             child_logs,
+            metrics,
             options,
         } = params;
 
@@ -175,17 +177,77 @@ impl AppSnapBackend {
             NativeCollector::for_logs_and_storage(label).with_child_logs(child_logs)
         };
 
+        let pre_sampled = if options.sections.metrics {
+            metrics.filter(|m| !m.is_empty())
+        } else {
+            None
+        };
+        let mut collector_opts = options.clone();
+        if pre_sampled.is_some() {
+            // Avoid a redundant OS metrics poll when `cmd_run --watch` already sampled the window.
+            collector_opts.sections.metrics = false;
+        }
+
         if let Some(ep) = effective_cdp {
             let cdp_collector = CdpCollector::new(ep).with_allow_remote(allow_remote_cdp);
             let collectors: [&dyn Collector; 2] = [&cdp_collector, &native_collector];
-            run_collectors(&collectors, options, &mut snapshot)?;
+            run_collectors(&collectors, &collector_opts, &mut snapshot)?;
         } else {
             let collectors: [&dyn Collector; 1] = [&native_collector];
-            run_collectors(&collectors, options, &mut snapshot)?;
+            run_collectors(&collectors, &collector_opts, &mut snapshot)?;
+        }
+
+        if let Some(mut pre_sampled) = pre_sampled {
+            if options.redact {
+                for alert in &mut pre_sampled.alerts {
+                    alert.message = redact_text(&alert.message);
+                }
+            }
+            if let Some(cur) = &pre_sampled.current
+                && snapshot.target.memory_bytes.is_none()
+            {
+                snapshot.target.memory_bytes = Some(cur.memory_bytes);
+            }
+            snapshot.metrics = pre_sampled;
         }
 
         Ok(snapshot)
     }
+}
+
+/// Resolves a native process target for `appsnap metrics`, enforcing ADR-006.
+pub fn resolve_metrics_target(
+    target: Option<&str>,
+    pid: Option<u32>,
+) -> Result<ResolvedNativeTarget, CollectorError> {
+    let target_str = target.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(t) = target_str
+        && denylist::is_denied_text(t)
+    {
+        return Err(CollectorError::DeniedTarget {
+            target: t.to_string(),
+            reason: "protected by ADR-006 proxy denylist".to_string(),
+        });
+    }
+
+    if let Some(p) = pid {
+        return resolve_target_pid(p);
+    }
+
+    if let Some(raw) = target_str {
+        if let Some((parsed_pid, preferred_hwnd)) = parse_native_target_id(raw)? {
+            let mut resolved = resolve_target_pid(parsed_pid)?;
+            if let Some(hwnd) = preferred_hwnd {
+                apply_preferred_hwnd(&mut resolved, hwnd)?;
+            }
+            return Ok(resolved);
+        }
+        return resolve_target_str(raw);
+    }
+
+    Err(CollectorError::TargetNotFound(
+        "no target specified; pass a target name/ID or --pid <pid>".to_string(),
+    ))
 }
 
 impl McpBackend for AppSnapBackend {
@@ -699,5 +761,56 @@ mod tests {
                 "expected TargetNotFound for `{invalid}`, got {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn capture_managed_child_redacts_presampled_metrics_alerts() {
+        use appsnap_core::{MetricsAlert, MetricsAlertKind, ProcessMetricsSample};
+
+        let backend = AppSnapBackend::new();
+        let pre = MetricsSection {
+            current: Some(ProcessMetricsSample {
+                timestamp_ms: 100,
+                process_count: 1,
+                cpu_pct_tenths: Some(50),
+                memory_bytes: 16 * 1024 * 1024,
+                handles: Some(40),
+                threads: Some(2),
+                open_sockets: 0,
+            }),
+            min: None,
+            max: None,
+            sample_count: 1,
+            window_ms: 0,
+            alerts: vec![MetricsAlert {
+                kind: MetricsAlertKind::MemoryRising,
+                timestamp_ms: 100,
+                message: "memory rising token=sk-testsecretkey1234567890abcdef".to_string(),
+            }],
+        };
+
+        let snap = backend
+            .capture_managed_child(ManagedChildCapture {
+                program: "worker.exe",
+                child_pid: 999_999,
+                alive: false,
+                exit_code: Some(0),
+                cdp_endpoint: None,
+                allow_remote_cdp: false,
+                child_logs: ChildLogBuffer::default(),
+                metrics: Some(pre),
+                options: &CaptureOptions::default(),
+            })
+            .expect("capture managed child with pre-sampled metrics");
+
+        assert_eq!(snap.metrics.alerts.len(), 1);
+        assert!(
+            !snap.metrics.alerts[0]
+                .message
+                .contains("sk-testsecretkey1234567890abcdef"),
+            "secret leaked in pre-sampled alert: {}",
+            snap.metrics.alerts[0].message
+        );
+        assert!(snap.metrics.alerts[0].message.contains("<REDACTED"));
     }
 }
