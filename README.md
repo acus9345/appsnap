@@ -11,7 +11,7 @@ Capture a running app's whole state (**UI tree, logs, network, storage, metrics*
 | `crates/appsnap-core` | Shared `Snapshot` IR, `Collector` trait, metrics trend detector, ADR-006 denylist, default-on secret redactor, char-budgeted `.appsnap.txt` renderer, structured diff engine, and `~/.appsnap` store/GC. |
 | `crates/appsnap-cdp` | Pure-Rust loopback Chrome DevTools Protocol client (HTTP `/json/list` & `/json/version` discovery + RFC 6455 WebSocket + JSON-RPC 2.0) collecting AX/DOM UI, console/pageerror logs, resource timing + live network events, and browser storage (`localStorage`, `sessionStorage`, cookies, IndexedDB, Cache Storage). |
 | `crates/appsnap-native` | Background-only, read-only Windows collectors: top-level window/process discovery, `--remote-debugging-port` detection, COM UI Automation tree, IP Helper TCP/UDP sockets, process-tree metrics (CPU, memory, handles, threads, sockets), read-only log file tailing + `appsnap run` stdout/stderr tee, and read-only storage/SQLite-WAL inspection. |
-| `crates/appsnap-mcp` | Stdio JSON-RPC 2.0 MCP server (`appsnap_targets`, `appsnap_see`, `appsnap_capture`, `appsnap_diff`) supporting NDJSON and `Content-Length` framing. |
+| `crates/appsnap-mcp` | Stdio JSON-RPC 2.0 MCP server (`appsnap_targets`, `appsnap_see`, `appsnap_capture`, `appsnap_diff`, `appsnap_logs`) supporting NDJSON and `Content-Length` framing. |
 | `crates/appsnap` | `clap` CLI binary (`appsnap`) and shared hybrid target router (`cdp`, `native`, `cdp+native`, and log/storage-only captures). |
 
 ## Build & Test
@@ -45,10 +45,16 @@ appsnap capture [same flags as see] [--out <path>]
 # Compare two saved snapshots (by snapshot ID or .json/.txt file path)
 appsnap diff <old> <new> [--sections ...] [--budget <chars>] [--full] [--json]
 
-# Spawn a command, tee stdout/stderr into [logs], and snapshot on --watch or exit
+# Spawn a command, tee stdout/stderr into [logs], and snapshot on --watch/exit (or --follow logs)
 appsnap run [--out <path>] [--watch <ms>] [--cdp <endpoint>] [--log <path>...]
             [--storage-dir <path>...] [--sections ...] [--budget <chars>]
-            [--full] [--save] [--json] [--quiet] -- <cmd> [args...]
+            [--full] [--save] [--json] [--quiet] [--follow] -- <cmd> [args...]
+
+# Stream new logs (--follow) or return only new lines since previous call (--since-last)
+appsnap logs [target] [--cdp <endpoint>] [--allow-remote-cdp] [--pid <pid>]
+             [--log <path>...] [--follow] [--since-last] [--agent <id>]
+             [--watch <ms>] [--poll-ms <ms>] [--timeout <ms>]
+             [--budget <chars>] [--full] [--json] [--no-redact] [-- <cmd> [args...]]
 
 # Inspect or prune local snapshot history
 appsnap history [n] [--json]
@@ -69,6 +75,11 @@ appsnap mcp
 - **Native desktop / process:** window title substring, executable name, `native:pid-<N>`, or `--pid <pid>`.
 - **Automatic hybrid (`cdp+native`):** when a resolved native process (or `--pid`) exposes `--remote-debugging-port=<N>` in its command line, `appsnap` automatically runs `CdpCollector` for rich web UI/logs/network/storage alongside `NativeCollector` (with UIA skipped) for PID, memory, OS TCP/UDP sockets, and local log/storage paths. You can also combine `--cdp` and `--pid` explicitly.
 - **Log / storage only:** pass `--log <path>` and/or `--storage-dir <path>` without a live target to inspect files and SQLite databases read-only.
+
+### Logs Follow & Incremental Cursors
+
+- **`appsnap logs --follow`** (and **`appsnap run --follow`**) streams new redacted `[logs]` lines as they arrive from CDP (`Runtime` / `Log`), `--log <path>` files, or `-- <cmd>` stdout/stderr, keeping error/warning priority within `--budget`. Pass `--json` for NDJSON `LogEntry` lines.
+- **`appsnap logs --since-last`** returns only lines new since this agent's previous call, or `unchanged` when nothing new arrived. Per-agent cursors live under `~/.appsnap/cursors/<agent>.json` (set via `--agent <id>` or `APPSNAP_AGENT`, default `default`) and reset cleanly with a `warn:` line on file truncation or rotation.
 
 ### Metrics
 
@@ -165,3 +176,4 @@ Exposed tools:
 - `appsnap_see` — capture and return compact budgeted text (or JSON / diff against the latest saved snapshot). `sections` accepts `metrics`.
 - `appsnap_capture` — capture, persist `.json` + `.txt` into the local store, and return file paths + 1-line summary.
 - `appsnap_diff` — diff two saved snapshots by ID or `.json`/`.txt` file path.
+- `appsnap_logs` — collect logs from CDP, native targets, or `--log` paths with optional `since_last` and `agent_id` per-agent cursors (returns `unchanged` when no new lines arrived).
