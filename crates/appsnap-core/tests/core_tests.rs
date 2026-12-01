@@ -3,14 +3,16 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use appsnap_core::{
-    CaptureOptions, Collector, CollectorError, DiffKind, FixedClock, GcPolicy, LogEntry, LogLevel,
-    MAX_FRAME_BYTES, MAX_LOG_ENTRIES, MAX_UI_NODES, NetRequest, RenderOptions, SCHEMA_VERSION,
-    SectionMask, Snapshot, SnapshotStore, SocketEntry, StorageItem, StorageKind, StoreError,
+    CaptureOptions, Collector, CollectorError, DiffKind, FileCursorState, FixedClock, GcPolicy,
+    LogBatch, LogCursorStore, LogEntry, LogLevel, LogsSection, MAX_FRAME_BYTES, MAX_LOG_ENTRIES,
+    MAX_UI_NODES, MAX_VALUE_RENDER_CHARS, NetRequest, RenderOptions, SCHEMA_VERSION, SectionMask,
+    Snapshot, SnapshotStore, SocketEntry, StorageItem, StorageKind, StoreError, StreamCursorState,
     TargetDescriptor, TargetKind, TargetMeta, UiNode, check_path, check_process,
     check_target_descriptor, check_target_meta, diff_snapshots, diff_text_lines, filter_targets,
-    is_denied_path, is_denied_process_name, is_denied_text, is_sensitive_header, is_sensitive_key,
-    redact_key_value, redact_snapshot, redact_text, redact_url, render_diff, render_json,
-    render_text, run_collectors, slugify,
+    format_log_line, is_denied_path, is_denied_process_name, is_denied_text, is_sensitive_header,
+    is_sensitive_key, redact_key_value, redact_snapshot, redact_text, redact_url, render_diff,
+    render_json, render_logs_text, render_logs_text_with_warning, render_text, run_collectors,
+    sanitize_agent_id, select_budgeted_log_indices, slugify,
 };
 use chrono::{DateTime, Duration, Utc};
 use tempfile::TempDir;
@@ -1286,5 +1288,267 @@ fn metrics_section_renders_current_minmax_alerts_and_diffs() {
             metrics: true,
             ..SectionMask::none()
         }
+    );
+}
+
+#[test]
+fn log_cursor_store_persists_per_agent_blocks_traversal_and_preserves_cursors_on_gc() {
+    let tmp = TempDir::new().expect("tempdir");
+    let clock = Arc::new(FixedClock(
+        DateTime::parse_from_rfc3339("2026-12-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc),
+    ));
+    let store = SnapshotStore::with_clock(tmp.path().to_path_buf(), clock);
+    let cursor_store = LogCursorStore::from_snapshot_store(&store);
+
+    // Distinct agents with case/punctuation differences stay isolated.
+    let id_a = sanitize_agent_id("agent-A").expect("valid id");
+    let id_b = sanitize_agent_id("agent-B").expect("valid id");
+    let id_lower = sanitize_agent_id("agent-a").expect("valid id");
+    assert_ne!(id_a, id_b);
+    assert_ne!(id_a, id_lower);
+
+    // Unsafe agent IDs are rejected.
+    for bad in ["../escape", r"dir\agent", "a/b", "bad\0id"] {
+        assert!(
+            sanitize_agent_id(bad).is_err(),
+            "expected unsafe agent_id `{bad}` to be rejected"
+        );
+    }
+
+    let mut cur_a = cursor_store.load("agent-A").expect("load empty cursor");
+    assert!(cur_a.files.is_empty());
+    cur_a.files.insert(
+        "/tmp/app.log".to_string(),
+        FileCursorState {
+            path: "/tmp/app.log".to_string(),
+            offset: 128,
+            file_len: 128,
+            head_hash: Some(11),
+            tail_hash: Some(22),
+        },
+    );
+    let saved_path = cursor_store.save(&mut cur_a).expect("save cursor");
+    assert!(saved_path.exists());
+
+    let reloaded = cursor_store.load("agent-A").expect("reload cursor");
+    assert_eq!(reloaded.files["/tmp/app.log"].offset, 128);
+
+    // Another agent sees empty state.
+    let cur_b = cursor_store.load("agent-B").expect("load agent-B");
+    assert!(cur_b.files.is_empty());
+
+    // GC preserves valid cursor files while cleaning snapshots.
+    let report = store.gc(GcPolicy::default()).expect("gc");
+    assert_eq!(report.removed_files, 0);
+    assert!(saved_path.exists());
+}
+
+#[test]
+fn stream_cursor_overlap_handles_unchanged_growth_wraparound_and_reset() {
+    let mk = |msg: &str| LogEntry {
+        timestamp: Some("12:00:00.000".into()),
+        level: LogLevel::Info,
+        source: "console".into(),
+        message: msg.into(),
+        location: None,
+    };
+
+    let mut cur = StreamCursorState::new("cdp:test");
+    let batch1 = vec![mk("one"), mk("two"), mk("three")];
+    assert_eq!(cur.advance(&batch1), batch1);
+
+    // Repeat identical batch -> empty (`unchanged`).
+    assert!(cur.advance(&batch1).is_empty());
+
+    // Appended entry -> returns only `four`.
+    let batch2 = vec![mk("one"), mk("two"), mk("three"), mk("four")];
+    assert_eq!(cur.advance(&batch2), vec![mk("four")]);
+
+    // Sliding window eviction -> overlap `[three, four]` leaves `[five]`.
+    let batch3 = vec![mk("three"), mk("four"), mk("five")];
+    assert_eq!(cur.advance(&batch3), vec![mk("five")]);
+
+    // Stream reset / page reload -> returns all new entries.
+    let batch4 = vec![mk("reloaded-1"), mk("reloaded-2")];
+    assert_eq!(cur.advance(&batch4), batch4);
+
+    // Live `record()` retains duplicate identical lines without dropping them.
+    cur.record(&[mk("reloaded-2")]);
+    assert!(
+        cur.advance(&[mk("reloaded-2"), mk("reloaded-2")])
+            .is_empty()
+    );
+}
+
+#[test]
+fn render_logs_text_prioritizes_errors_and_warns_under_budget_and_redacts() {
+    let mut entries = Vec::new();
+    for i in 0..20 {
+        entries.push(LogEntry {
+            timestamp: Some(format!("14:00:{i:02}.000")),
+            level: LogLevel::Info,
+            source: "app.log".into(),
+            message: format!("routine info message number {i} with padding text"),
+            location: None,
+        });
+    }
+    entries.push(LogEntry {
+        timestamp: Some("14:00:25.000".into()),
+        level: LogLevel::Warn,
+        source: "app.log".into(),
+        message: concat!("Authorization: Bear", "er super_secret_token_99999").into(),
+        location: None,
+    });
+    entries.push(LogEntry {
+        timestamp: Some("14:00:26.000".into()),
+        level: LogLevel::Error,
+        source: "app.log".into(),
+        message: "Database failure sk-secretkey1234567890abcdef".into(),
+        location: None,
+    });
+
+    let batch = LogBatch::from_section(
+        "default",
+        "files:app.log",
+        LogsSection {
+            entries,
+            total_count: Some(22),
+            truncated: false,
+        },
+        true,
+        None,
+    );
+    assert!(!batch.unchanged);
+    let rendered = render_logs_text(
+        &batch.logs,
+        batch.redacted,
+        Some(260),
+        MAX_VALUE_RENDER_CHARS,
+    );
+    assert!(rendered.chars().count() <= 260, "rendered:\n{rendered}");
+    assert!(
+        rendered.contains("Database failure"),
+        "rendered:\n{rendered}"
+    );
+    assert!(rendered.contains("<REDACTED"), "rendered:\n{rendered}");
+    assert!(!rendered.contains("super_secret_token_99999"));
+    assert!(!rendered.contains("sk-secretkey1234567890abcdef"));
+    assert!(rendered.contains("omitted"), "rendered:\n{rendered}");
+}
+
+#[test]
+fn select_budgeted_log_indices_emits_error_under_tight_follow_budget() {
+    let mut entries = Vec::new();
+    for i in 0..20 {
+        entries.push(LogEntry {
+            timestamp: Some(format!("14:00:{i:02}.000")),
+            level: LogLevel::Info,
+            source: "app.log".into(),
+            message: format!("routine info message {i} with extra padding text"),
+            location: None,
+        });
+    }
+    entries.push(LogEntry {
+        timestamp: Some("14:00:25.000".into()),
+        level: LogLevel::Error,
+        source: "app.log".into(),
+        message: "critical failure".into(),
+        location: None,
+    });
+
+    let section = LogsSection {
+        entries,
+        total_count: Some(21),
+        truncated: false,
+    };
+    let (selected, omitted) =
+        select_budgeted_log_indices(&section, Some(90), MAX_VALUE_RENDER_CHARS);
+    assert!(
+        !selected.is_empty(),
+        "expected ERR line to fit inside tight budget 90"
+    );
+    assert!(omitted > 0);
+    let mut rendered_lines: Vec<String> = selected
+        .iter()
+        .map(|&idx| format_log_line(&section.entries[idx], MAX_VALUE_RENDER_CHARS))
+        .collect();
+    rendered_lines.push(format!("... (+{omitted} omitted; use --full)"));
+    let rendered = rendered_lines.join("\n");
+    assert!(
+        rendered.contains("critical failure"),
+        "rendered:\n{rendered}"
+    );
+    assert!(
+        rendered.chars().count() <= 90,
+        "exceeded budget 90 ({}):\n{rendered}",
+        rendered.chars().count()
+    );
+}
+
+#[test]
+fn sanitize_agent_id_avoids_windows_reserved_device_names() {
+    for reserved in [
+        "con", "CON", "prn", "aux", "nul", "com1", "COM9", "lpt1", "LPT9", "con.foo",
+    ] {
+        let sanitized = sanitize_agent_id(reserved).expect("sanitize reserved");
+        let stem = sanitized.split('.').next().unwrap_or(&sanitized);
+        assert!(
+            !matches!(
+                stem.to_ascii_lowercase().as_str(),
+                "con"
+                    | "prn"
+                    | "aux"
+                    | "nul"
+                    | "com1"
+                    | "com2"
+                    | "com3"
+                    | "com4"
+                    | "com5"
+                    | "com6"
+                    | "com7"
+                    | "com8"
+                    | "com9"
+                    | "lpt1"
+                    | "lpt2"
+                    | "lpt3"
+                    | "lpt4"
+                    | "lpt5"
+                    | "lpt6"
+                    | "lpt7"
+                    | "lpt8"
+                    | "lpt9"
+            ),
+            "sanitized `{reserved}` still produced reserved stem `{sanitized}`"
+        );
+    }
+}
+
+#[test]
+fn render_logs_text_with_warning_accounts_for_warn_prefix_in_budget() {
+    let logs = LogsSection {
+        entries: vec![LogEntry {
+            timestamp: Some("12:00:00.000".into()),
+            level: LogLevel::Error,
+            source: "app.log".into(),
+            message: "failure after rotation with a somewhat long message".into(),
+            location: None,
+        }],
+        total_count: Some(1),
+        truncated: false,
+    };
+    let rendered = render_logs_text_with_warning(
+        &logs,
+        true,
+        Some("file rotated; reset cursor"),
+        Some(120),
+        MAX_VALUE_RENDER_CHARS,
+    );
+    assert!(rendered.starts_with("warn: file rotated; reset cursor\n"));
+    assert!(
+        rendered.chars().count() <= 120,
+        "exceeded budget 120 ({}):\n{rendered}",
+        rendered.chars().count()
     );
 }

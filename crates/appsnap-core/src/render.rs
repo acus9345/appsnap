@@ -6,8 +6,8 @@ use std::fmt::Write as _;
 
 use crate::metrics::format_duration_ms;
 use crate::model::{
-    DEFAULT_BUDGET_CHARS, LogEntry, LogLevel, MAX_VALUE_RENDER_CHARS, MetricsSection, NetRequest,
-    SectionMask, Snapshot, SocketEntry, StorageItem, StorageKind, UiNode,
+    DEFAULT_BUDGET_CHARS, LogEntry, LogLevel, LogsSection, MAX_VALUE_RENDER_CHARS, MetricsSection,
+    NetRequest, SectionMask, Snapshot, SocketEntry, StorageItem, StorageKind, UiNode,
 };
 
 /// Options controlling text rendering of a `Snapshot`.
@@ -82,6 +82,136 @@ pub fn render_text(snapshot: &Snapshot, opts: &RenderOptions) -> String {
 
     // Final safety clamp if a very tight budget could not fit minimum headers.
     clamp_to_budget(rendered, Some(budget))
+}
+
+/// Renders a standalone `[logs]` section with error/warning priority budget
+/// truncation, matching the `[logs]` formatting in [`render_text`].
+#[must_use]
+pub fn render_logs_text(
+    logs: &LogsSection,
+    redacted: bool,
+    budget_chars: Option<usize>,
+    max_value_chars: usize,
+) -> String {
+    let mut block = build_logs_block(logs, max_value_chars);
+    let prefix = if redacted {
+        ""
+    } else {
+        "# [WARNING: redaction disabled]\n"
+    };
+    let Some(budget) = budget_chars else {
+        return format!("{prefix}{}", block.render());
+    };
+    let prefix_chars = prefix.chars().count();
+    if prefix_chars >= budget {
+        return clamp_to_budget(prefix.trim_end().to_string(), Some(budget));
+    }
+    block.apply_budget(budget - prefix_chars);
+    let rendered = format!("{prefix}{}", block.render());
+    clamp_to_budget(rendered, Some(budget))
+}
+
+/// Renders a standalone `[logs]` section with an optional `warn: <reason>`
+/// prefix accounted for inside `budget_chars`.
+#[must_use]
+pub fn render_logs_text_with_warning(
+    logs: &LogsSection,
+    redacted: bool,
+    reset_reason: Option<&str>,
+    budget_chars: Option<usize>,
+    max_value_chars: usize,
+) -> String {
+    let Some(reason) = reset_reason else {
+        return render_logs_text(logs, redacted, budget_chars, max_value_chars);
+    };
+    let warn_prefix = format!("warn: {}\n", sanitize_inline(reason, max_value_chars));
+    let Some(budget) = budget_chars else {
+        let rendered = render_logs_text(logs, redacted, None, max_value_chars);
+        return format!("{warn_prefix}{rendered}");
+    };
+    let warn_chars = warn_prefix.chars().count();
+    if warn_chars >= budget {
+        return clamp_to_budget(warn_prefix.trim_end().to_string(), Some(budget));
+    }
+    let rendered = render_logs_text(logs, redacted, Some(budget - warn_chars), max_value_chars);
+    clamp_to_budget(format!("{warn_prefix}{rendered}"), Some(budget))
+}
+
+/// Formats a single [`LogEntry`] in compact `.appsnap.txt` log-line style.
+#[must_use]
+pub fn format_log_line(entry: &LogEntry, max_value_chars: usize) -> String {
+    format_log_entry(entry, max_value_chars)
+}
+
+/// Selects indices from `logs.entries` that fit within `budget_chars` for a
+/// headerless `--follow` batch using error/warning priority (preferring newer
+/// entries within the same severity). Returns `(selected_indices_in_order, omitted_count)`.
+#[must_use]
+pub fn select_budgeted_log_indices(
+    logs: &LogsSection,
+    budget_chars: Option<usize>,
+    max_value_chars: usize,
+) -> (Vec<usize>, usize) {
+    let block = build_logs_block(logs, max_value_chars);
+    let total = block.effective_total;
+    if block.items.is_empty() {
+        return (Vec::new(), total);
+    }
+    let Some(budget) = budget_chars else {
+        let selected: Vec<usize> = (0..block.items.len()).collect();
+        let omitted = total.saturating_sub(selected.len());
+        return (selected, omitted);
+    };
+
+    let notice_chars = |omitted: usize| -> usize {
+        if omitted > 0 {
+            format!("... (+{omitted} omitted; use --full)")
+                .chars()
+                .count()
+        } else {
+            0
+        }
+    };
+
+    let all_chars: usize =
+        block.items.iter().map(|it| it.chars).sum::<usize>() + block.items.len().saturating_sub(1);
+    let all_omitted = total.saturating_sub(block.items.len());
+    let all_total_chars = if all_omitted > 0 {
+        all_chars + 1 + notice_chars(all_omitted)
+    } else {
+        all_chars
+    };
+    if all_total_chars <= budget {
+        return ((0..block.items.len()).collect(), all_omitted);
+    }
+
+    let mut ranked: Vec<usize> = (0..block.items.len()).collect();
+    ranked.sort_by_key(|&i| {
+        let item = &block.items[i];
+        (item.priority, item.tie_break, item.order)
+    });
+
+    let mut chosen = Vec::new();
+    let mut sum_line_chars = 0usize;
+    for idx in ranked {
+        let next_sum = sum_line_chars + block.items[idx].chars;
+        let next_count = chosen.len() + 1;
+        let next_omitted = total.saturating_sub(next_count);
+        let next_total = next_sum
+            + (next_count - 1)
+            + if next_omitted > 0 {
+                1 + notice_chars(next_omitted)
+            } else {
+                0
+            };
+        if next_total <= budget {
+            chosen.push(idx);
+            sum_line_chars = next_sum;
+        }
+    }
+    chosen.sort_unstable();
+    let omitted = total.saturating_sub(chosen.len());
+    (chosen, omitted)
 }
 
 fn render_header(snapshot: &Snapshot, max_val: usize) -> String {
@@ -385,6 +515,55 @@ impl SectionBlock {
     }
 }
 
+fn build_logs_block(logs: &LogsSection, max_val: usize) -> SectionBlock {
+    let len = logs.entries.len();
+    let errors = logs
+        .entries
+        .iter()
+        .filter(|e| e.level == LogLevel::Error)
+        .count();
+    let warns = logs
+        .entries
+        .iter()
+        .filter(|e| e.level == LogLevel::Warn)
+        .count();
+    let items: Vec<SectionItem> = logs
+        .entries
+        .iter()
+        .enumerate()
+        .map(|(i, entry)| {
+            let line = format_log_entry(entry, max_val);
+            let priority = match entry.level {
+                LogLevel::Error => 0,
+                LogLevel::Warn => 1,
+                LogLevel::Info => 2,
+                LogLevel::Debug => 3,
+            };
+            let chars = line.chars().count();
+            SectionItem {
+                order: i,
+                priority,
+                // Prefer newer log lines within the same severity.
+                tie_break: len.saturating_sub(i),
+                line,
+                chars,
+            }
+        })
+        .collect();
+    let total = logs.effective_total();
+    SectionBlock::new(
+        "logs",
+        SectionHeaderKind::Logs {
+            total,
+            errors,
+            warns,
+        },
+        items,
+        total,
+        logs.truncated,
+    )
+}
+
 fn build_section_blocks(snapshot: &Snapshot, opts: &RenderOptions) -> Vec<SectionBlock> {
     let mut blocks = Vec::new();
     let max_val = opts.max_value_chars;
@@ -425,55 +604,7 @@ fn build_section_blocks(snapshot: &Snapshot, opts: &RenderOptions) -> Vec<Sectio
     }
 
     if opts.sections.logs {
-        let len = snapshot.logs.entries.len();
-        let errors = snapshot
-            .logs
-            .entries
-            .iter()
-            .filter(|e| e.level == LogLevel::Error)
-            .count();
-        let warns = snapshot
-            .logs
-            .entries
-            .iter()
-            .filter(|e| e.level == LogLevel::Warn)
-            .count();
-        let items: Vec<SectionItem> = snapshot
-            .logs
-            .entries
-            .iter()
-            .enumerate()
-            .map(|(i, entry)| {
-                let line = format_log_entry(entry, max_val);
-                let priority = match entry.level {
-                    LogLevel::Error => 0,
-                    LogLevel::Warn => 1,
-                    LogLevel::Info => 2,
-                    LogLevel::Debug => 3,
-                };
-                let chars = line.chars().count();
-                SectionItem {
-                    order: i,
-                    priority,
-                    // Prefer newer log lines within the same severity.
-                    tie_break: len.saturating_sub(i),
-                    line,
-                    chars,
-                }
-            })
-            .collect();
-        let total = snapshot.logs.effective_total();
-        blocks.push(SectionBlock::new(
-            "logs",
-            SectionHeaderKind::Logs {
-                total,
-                errors,
-                warns,
-            },
-            items,
-            total,
-            snapshot.logs.truncated,
-        ));
+        blocks.push(build_logs_block(&snapshot.logs, max_val));
     }
 
     if opts.sections.network {

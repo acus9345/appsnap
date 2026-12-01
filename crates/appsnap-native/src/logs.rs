@@ -11,7 +11,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use appsnap_core::denylist::{check_path, check_process, is_denied_text};
-use appsnap_core::{CollectorError, LogEntry, LogLevel, LogsSection, MAX_LOG_ENTRIES};
+use appsnap_core::{
+    CollectorError, FILE_CURSOR_SAMPLE_BYTES, FileCursorState, LogEntry, LogLevel, LogsSection,
+    MAX_LOG_ENTRIES, fnv1a_64, normalize_cursor_path_key,
+};
 use chrono::Utc;
 
 /// Default maximum tail bytes read from the end of each log file (256 KiB).
@@ -132,6 +135,18 @@ fn infer_log_level(text: &str, default_level: LogLevel) -> LogLevel {
     default_level
 }
 
+/// Result of reading new log lines from a file relative to an optional
+/// [`FileCursorState`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncrementalFileRead {
+    pub entries: Vec<LogEntry>,
+    pub total_seen: usize,
+    pub truncated: bool,
+    pub reset: bool,
+    pub reset_reason: Option<String>,
+    pub next_cursor: FileCursorState,
+}
+
 /// Tails the end of a single log file strictly read-only (`File::open`),
 /// bounding both bytes read (`max_bytes`) and lines returned (`max_lines`).
 ///
@@ -141,6 +156,147 @@ pub fn tail_log_file(
     max_lines: usize,
     max_bytes: usize,
 ) -> Result<(Vec<LogEntry>, usize, bool), CollectorError> {
+    let read = read_log_file_incremental(path, None, max_lines, max_bytes)?;
+    Ok((read.entries, read.total_seen, read.truncated))
+}
+
+/// Reads log entries from `path` strictly read-only, resuming from `cursor`
+/// when valid or resetting cleanly when the file was truncated or rotated.
+pub fn read_log_file_incremental(
+    path: &Path,
+    cursor: Option<&FileCursorState>,
+    max_lines: usize,
+    max_bytes: usize,
+) -> Result<IncrementalFileRead, CollectorError> {
+    let (mut file, file_len, source, canonical_key) = open_checked_log_file(path)?;
+    let max_bytes_u64 = (max_bytes.max(1)) as u64;
+
+    let (read_start, sought_mid_file, reset, reset_reason) = match cursor {
+        None => {
+            let sought = file_len > max_bytes_u64;
+            let start = if sought { file_len - max_bytes_u64 } else { 0 };
+            (start, sought, false, None)
+        }
+        Some(prev) => {
+            if file_len < prev.offset {
+                let sought = file_len > max_bytes_u64;
+                let start = if sought { file_len - max_bytes_u64 } else { 0 };
+                (
+                    start,
+                    sought,
+                    true,
+                    Some(format!(
+                        "log file `{source}` truncated ({} -> {file_len} bytes); cursor reset",
+                        prev.offset
+                    )),
+                )
+            } else if prev.offset == 0 {
+                let sought = file_len > max_bytes_u64;
+                let start = if sought { file_len - max_bytes_u64 } else { 0 };
+                (start, sought, false, None)
+            } else if cursor_matches_file(&mut file, prev)? {
+                if file_len == prev.offset {
+                    let mut next = prev.clone();
+                    next.path = canonical_key;
+                    return Ok(IncrementalFileRead {
+                        entries: Vec::new(),
+                        total_seen: 0,
+                        truncated: false,
+                        reset: false,
+                        reset_reason: None,
+                        next_cursor: next,
+                    });
+                }
+                let unread = file_len - prev.offset;
+                let sought = unread > max_bytes_u64;
+                let start = if sought {
+                    file_len - max_bytes_u64
+                } else {
+                    prev.offset
+                };
+                (start, sought, false, None)
+            } else {
+                let sought = file_len > max_bytes_u64;
+                let start = if sought { file_len - max_bytes_u64 } else { 0 };
+                (
+                    start,
+                    sought,
+                    true,
+                    Some(format!(
+                        "log file `{source}` rotated or replaced; cursor reset"
+                    )),
+                )
+            }
+        }
+    };
+
+    file.seek(SeekFrom::Start(read_start))?;
+    let expected_cap = (file_len.saturating_sub(read_start)).min(max_bytes_u64) as usize;
+    let mut raw = Vec::with_capacity(expected_cap);
+    (&mut file).take(max_bytes_u64).read_to_end(&mut raw)?;
+    let next_offset = read_start.saturating_add(raw.len() as u64);
+
+    let (entries, total_seen, line_truncated) =
+        parse_log_chunk(&source, &raw, sought_mid_file, max_lines);
+    let (head_hash, tail_hash) = compute_file_edge_hashes(&mut file, next_offset)?;
+
+    Ok(IncrementalFileRead {
+        entries,
+        total_seen,
+        truncated: sought_mid_file || line_truncated,
+        reset,
+        reset_reason,
+        next_cursor: FileCursorState {
+            path: canonical_key,
+            offset: next_offset,
+            file_len,
+            head_hash,
+            tail_hash,
+        },
+    })
+}
+
+/// Reads incremental entries across multiple `--log` files strictly read-only,
+/// updating `cursors` (keyed by canonical file path) in place.
+pub fn collect_log_files_incremental(
+    paths: &[PathBuf],
+    cursors: &mut std::collections::BTreeMap<String, FileCursorState>,
+    max_entries: usize,
+) -> Result<(Vec<LogEntry>, usize, bool, Vec<String>), CollectorError> {
+    for path in paths {
+        check_path(path)?;
+    }
+
+    let cap = max_entries.min(MAX_LOG_ENTRIES);
+    let mut combined = Vec::new();
+    let mut total = 0usize;
+    let mut truncated = false;
+    let mut reset_reasons = Vec::new();
+
+    for path in paths {
+        let key = normalize_cursor_path_key(path);
+        let prev = cursors.get(&key);
+        let read = read_log_file_incremental(path, prev, cap, DEFAULT_LOG_TAIL_BYTES)?;
+        total = total.saturating_add(read.total_seen);
+        truncated |= read.truncated;
+        if let Some(reason) = read.reset_reason {
+            reset_reasons.push(reason);
+        }
+        cursors.insert(read.next_cursor.path.clone(), read.next_cursor);
+        combined.extend(read.entries);
+    }
+
+    if combined.len() > cap {
+        let drop_count = combined.len() - cap;
+        combined.drain(..drop_count);
+        truncated = true;
+    }
+
+    let effective_total = total.max(combined.len());
+    Ok((combined, effective_total, truncated, reset_reasons))
+}
+
+fn open_checked_log_file(path: &Path) -> Result<(File, u64, String, String), CollectorError> {
     check_path(path)?;
 
     let sym_meta = fs::symlink_metadata(path)?;
@@ -160,32 +316,31 @@ pub fn tail_log_file(
         check_path(&canon)?;
     }
 
-    let mut file = File::open(path)?;
+    let file = File::open(path)?;
     let file_len = file.metadata()?.len();
-    let max_bytes_u64 = (max_bytes.max(1)) as u64;
-    let sought_mid_file = file_len > max_bytes_u64;
-    if sought_mid_file {
-        file.seek(SeekFrom::Start(file_len - max_bytes_u64))?;
-    }
+    let source = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("log")
+        .to_string();
+    let canonical_key = normalize_cursor_path_key(path);
+    Ok((file, file_len, source, canonical_key))
+}
 
-    let mut raw = Vec::with_capacity((file_len.min(max_bytes_u64)) as usize);
-    file.take(max_bytes_u64).read_to_end(&mut raw)?;
-
-    let mut text = String::from_utf8_lossy(&raw).into_owned();
-    if sought_mid_file {
-        // Drop partial leading line after seeking mid-file.
+fn parse_log_chunk(
+    source: &str,
+    raw: &[u8],
+    drop_leading_partial: bool,
+    max_lines: usize,
+) -> (Vec<LogEntry>, usize, bool) {
+    let mut text = String::from_utf8_lossy(raw).into_owned();
+    if drop_leading_partial {
         if let Some(nl) = text.find('\n') {
             text.drain(..=nl);
         } else {
             text.clear();
         }
     }
-
-    let source = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("log")
-        .to_string();
 
     let cap = max_lines.min(MAX_LOG_ENTRIES);
     let mut ring: VecDeque<LogEntry> = VecDeque::with_capacity(cap.min(64));
@@ -201,7 +356,7 @@ pub fn tail_log_file(
         } else {
             line
         };
-        let entry = parse_log_line(&source, clipped, LogLevel::Info);
+        let entry = parse_log_line(source, clipped, LogLevel::Info);
         if cap > 0 {
             if ring.len() == cap {
                 ring.pop_front();
@@ -210,8 +365,42 @@ pub fn tail_log_file(
         }
     }
 
-    let truncated = sought_mid_file || total_seen > ring.len();
-    Ok((ring.into_iter().collect(), total_seen, truncated))
+    let truncated = total_seen > ring.len();
+    (ring.into_iter().collect(), total_seen, truncated)
+}
+
+fn cursor_matches_file(file: &mut File, prev: &FileCursorState) -> Result<bool, CollectorError> {
+    let (Some(expected_head), Some(expected_tail)) = (prev.head_hash, prev.tail_hash) else {
+        return Ok(false);
+    };
+    let (actual_head, actual_tail) = compute_file_edge_hashes(file, prev.offset)?;
+    Ok(actual_head == Some(expected_head) && actual_tail == Some(expected_tail))
+}
+
+fn compute_file_edge_hashes(
+    file: &mut File,
+    offset: u64,
+) -> Result<(Option<u64>, Option<u64>), CollectorError> {
+    if offset == 0 {
+        return Ok((None, None));
+    }
+    let sample_len = (offset as usize).min(FILE_CURSOR_SAMPLE_BYTES);
+    let mut head_buf = vec![0u8; sample_len];
+    file.seek(SeekFrom::Start(0))?;
+    file.read_exact(&mut head_buf)?;
+    let head_hash = fnv1a_64(&head_buf);
+
+    let tail_hash = if offset <= FILE_CURSOR_SAMPLE_BYTES as u64 {
+        head_hash
+    } else {
+        let tail_start = offset - sample_len as u64;
+        let mut tail_buf = vec![0u8; sample_len];
+        file.seek(SeekFrom::Start(tail_start))?;
+        file.read_exact(&mut tail_buf)?;
+        fnv1a_64(&tail_buf)
+    };
+
+    Ok((Some(head_hash), Some(tail_hash)))
 }
 
 /// Tails multiple log files strictly read-only, enforcing ADR-006 on every path
@@ -266,6 +455,15 @@ impl Default for ChildLogBuffer {
     fn default() -> Self {
         Self::new(MAX_LOG_ENTRIES)
     }
+}
+
+/// Incremental read result from [`ChildLogBuffer::read_since`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChildLogRead {
+    pub entries: Vec<LogEntry>,
+    pub next_cursor: usize,
+    pub total_count: usize,
+    pub dropped: usize,
 }
 
 impl ChildLogBuffer {
@@ -323,6 +521,25 @@ impl ChildLogBuffer {
             guard.total_count,
             guard.truncated,
         )
+    }
+
+    /// Reads only entries pushed since `cursor` (a prior `total_count`),
+    /// returning the new entries, updated cursor, current `total_count`, and
+    /// any entries evicted before being read.
+    #[must_use]
+    pub fn read_since(&self, cursor: usize) -> ChildLogRead {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let unread = guard.total_count.saturating_sub(cursor);
+        let take_count = unread.min(guard.entries.len());
+        let dropped = unread.saturating_sub(take_count);
+        let start = guard.entries.len().saturating_sub(take_count);
+        let entries = guard.entries.iter().skip(start).cloned().collect();
+        ChildLogRead {
+            entries,
+            next_cursor: guard.total_count,
+            total_count: guard.total_count,
+            dropped,
+        }
     }
 
     /// Appends all currently buffered entries into `section`, preserving totals
@@ -498,6 +715,16 @@ impl ManagedChild {
         if let Some(handle) = self.stderr_thread.take() {
             let _ = handle.join();
         }
+    }
+}
+
+impl Drop for ManagedChild {
+    fn drop(&mut self) {
+        if let Ok(None) = self.child.try_wait() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+        self.join_io();
     }
 }
 

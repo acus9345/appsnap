@@ -485,6 +485,9 @@ fn cli_adr006_refuses_denied_targets_paths_and_run() {
         &["see", "--log", r"C:\Tools\sing-box\proxy.log"],
         &["see", "--storage-dir", r"C:\Tools\singbox-watch"],
         &["run", "--", "sing-box.exe", "version"],
+        &["logs", "sing-box.exe"],
+        &["logs", "--log", r"C:\Tools\sing-box\proxy.log"],
+        &["logs", "--", "sing-box.exe", "version"],
     ];
 
     for argv in cases {
@@ -578,7 +581,8 @@ fn cli_mcp_stdio_roundtrip() {
             "appsnap_targets",
             "appsnap_see",
             "appsnap_capture",
-            "appsnap_diff"
+            "appsnap_diff",
+            "appsnap_logs"
         ]
     );
 
@@ -683,7 +687,56 @@ fn cli_mcp_stdio_roundtrip() {
         "unchanged"
     );
 
-    // 8. tools/call appsnap_see on ADR-006 denied target -> tool error
+    // 8. tools/call appsnap_logs with since_last=true against mock CDP -> initial then unchanged
+    let logs_1 = send_and_read(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 70,
+            "method": "tools/call",
+            "params": {
+                "name": "appsnap_logs",
+                "arguments": {
+                    "cdp": format!("http://127.0.0.1:{}", server.port),
+                    "since_last": true,
+                    "agent_id": "stdio-agent"
+                }
+            }
+        }),
+    );
+    let logs_1_text = logs_1["result"]["content"][0]["text"]
+        .as_str()
+        .expect("logs_1 text");
+    assert!(logs_1_text.contains("[logs]"), "logs_1:\n{logs_1_text}");
+    assert!(logs_1_text.contains("HTTP 502 from /api/orders/99"));
+
+    let logs_2 = send_and_read(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 71,
+            "method": "tools/call",
+            "params": {
+                "name": "appsnap_logs",
+                "arguments": {
+                    "cdp": format!("http://127.0.0.1:{}", server.port),
+                    "since_last": true,
+                    "agent_id": "stdio-agent"
+                }
+            }
+        }),
+    );
+    assert_eq!(
+        logs_2["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .trim(),
+        "unchanged"
+    );
+
+    // 9. tools/call appsnap_see on ADR-006 denied target -> tool error
     let denied_call = send_and_read(
         &mut stdin,
         &mut reader,
@@ -707,6 +760,474 @@ fn cli_mcp_stdio_roundtrip() {
     drop(stdin);
     let status = child.wait().expect("wait appsnap mcp");
     assert!(status.success(), "appsnap mcp exited with {status:?}");
+
+    server.shutdown();
+}
+
+#[test]
+fn cli_logs_since_last_unchanged_incremental_rotation_and_budget() {
+    let tmp = TempDir::new().expect("tempdir");
+    let store = tmp.path().join("store");
+    let log_path = tmp.path().join("service.log");
+
+    fs::write(
+        &log_path,
+        format!(
+            "2026-12-01 10:00:01 INFO Service starting\n\
+             2026-12-01 10:00:02 WARN Authorization: Bearer {FAKE_JWT}\n"
+        ),
+    )
+    .expect("write initial log");
+
+    // 1. First `--since-last` call returns initial lines with redaction ON.
+    let first = appsnap_cmd(&store)
+        .args([
+            "logs",
+            "--log",
+            log_path.to_str().unwrap(),
+            "--since-last",
+            "--agent",
+            "worker-a",
+        ])
+        .output()
+        .expect("logs first");
+    assert!(
+        first.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let first_out = String::from_utf8_lossy(&first.stdout);
+    assert!(first_out.contains("Service starting"), "out:\n{first_out}");
+    assert!(first_out.contains("<REDACTED:header>"), "out:\n{first_out}");
+    assert!(!first_out.contains(FAKE_JWT));
+    assert!(store.join("cursors").join("worker-a.json").exists());
+
+    // 2. Two consecutive calls with no new lines return `unchanged`.
+    for _ in 0..2 {
+        let same = appsnap_cmd(&store)
+            .args([
+                "logs",
+                "--log",
+                log_path.to_str().unwrap(),
+                "--since-last",
+                "--agent",
+                "worker-a",
+            ])
+            .output()
+            .expect("logs unchanged");
+        assert!(same.status.success());
+        assert_eq!(String::from_utf8_lossy(&same.stdout).trim(), "unchanged");
+    }
+
+    // 3. Append new lines -> returns ONLY those new lines (with redaction & error priority budget).
+    {
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(&log_path)
+            .expect("open append");
+        for i in 0..10 {
+            writeln!(
+                f,
+                "2026-12-01 10:01:{i:02} INFO routine tick {i} padding-xxxxxxxxxxxxxxxxxx"
+            )
+            .expect("append info");
+        }
+        writeln!(f, "2026-12-01 10:01:20 ERROR upstream key={FAKE_API_KEY}").expect("append error");
+    }
+
+    let delta = appsnap_cmd(&store)
+        .args([
+            "logs",
+            "--log",
+            log_path.to_str().unwrap(),
+            "--since-last",
+            "--agent",
+            "worker-a",
+            "--budget",
+            "220",
+        ])
+        .output()
+        .expect("logs delta");
+    assert!(delta.status.success());
+    let delta_out = String::from_utf8_lossy(&delta.stdout);
+    assert!(
+        !delta_out.contains("Service starting"),
+        "old line leaked:\n{delta_out}"
+    );
+    assert!(
+        delta_out.contains("upstream key=<REDACTED:api_key>"),
+        "out:\n{delta_out}"
+    );
+    assert!(!delta_out.contains(FAKE_API_KEY));
+    assert!(
+        delta_out.chars().count() <= 220,
+        "budget exceeded:\n{delta_out}"
+    );
+
+    // 4. Independent agent (`worker-b`) gets its own cursor from the beginning.
+    let other_agent = appsnap_cmd(&store)
+        .args([
+            "logs",
+            "--log",
+            log_path.to_str().unwrap(),
+            "--since-last",
+            "--agent",
+            "worker-b",
+        ])
+        .output()
+        .expect("logs worker-b");
+    assert!(other_agent.status.success());
+    let other_out = String::from_utf8_lossy(&other_agent.stdout);
+    assert!(other_out.contains("Service starting"), "out:\n{other_out}");
+    assert!(other_out.contains("upstream key=<REDACTED:api_key>"));
+
+    // 5. Truncate/rotate log file -> cursor resets cleanly for `worker-a`.
+    fs::write(
+        &log_path,
+        "2026-12-01 10:05:00 ERROR rotated fresh failure\n",
+    )
+    .expect("rotate file");
+    let rotated = appsnap_cmd(&store)
+        .args([
+            "logs",
+            "--log",
+            log_path.to_str().unwrap(),
+            "--since-last",
+            "--agent",
+            "worker-a",
+        ])
+        .output()
+        .expect("logs rotated");
+    assert!(rotated.status.success());
+    let rotated_out = String::from_utf8_lossy(&rotated.stdout);
+    assert!(
+        rotated_out.contains("rotated fresh failure"),
+        "out:\n{rotated_out}"
+    );
+    assert!(
+        rotated_out.contains("warn:"),
+        "expected reset notice:\n{rotated_out}"
+    );
+
+    // 6. CDP `--since-last` returns initial console logs then `unchanged`.
+    let server = MockCdpServer::start();
+    let cdp_ep = format!("http://127.0.0.1:{}", server.port);
+    let cdp1 = appsnap_cmd(&store)
+        .args([
+            "logs",
+            "--cdp",
+            &cdp_ep,
+            "--since-last",
+            "--agent",
+            "cdp-agent",
+        ])
+        .output()
+        .expect("cdp logs 1");
+    assert!(cdp1.status.success());
+    let cdp1_out = String::from_utf8_lossy(&cdp1.stdout);
+    assert!(
+        cdp1_out.contains("HTTP 502 from /api/orders/99"),
+        "out:\n{cdp1_out}"
+    );
+
+    let cdp2 = appsnap_cmd(&store)
+        .args([
+            "logs",
+            "--cdp",
+            &cdp_ep,
+            "--since-last",
+            "--agent",
+            "cdp-agent",
+        ])
+        .output()
+        .expect("cdp logs 2");
+    assert!(cdp2.status.success());
+    assert_eq!(String::from_utf8_lossy(&cdp2.stdout).trim(), "unchanged");
+
+    server.shutdown();
+}
+
+#[test]
+fn cli_logs_follow_streams_file_child_and_cdp() {
+    let tmp = TempDir::new().expect("tempdir");
+    let store = tmp.path().join("store");
+    let log_path = tmp.path().join("follow.log");
+    fs::write(&log_path, "12:00:00 INFO initial line\n").expect("write initial");
+
+    // 1. `appsnap logs --follow --log ... --watch 500` streams appended line.
+    let writer_path = log_path.clone();
+    let writer = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(120));
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(&writer_path)
+            .expect("open append");
+        writeln!(f, "12:00:01 ERROR streamed live token={FAKE_API_KEY}").expect("append live");
+    });
+
+    let follow_file = appsnap_cmd(&store)
+        .args([
+            "logs",
+            "--log",
+            log_path.to_str().unwrap(),
+            "--follow",
+            "--watch",
+            "500",
+            "--poll-ms",
+            "30",
+        ])
+        .output()
+        .expect("logs --follow file");
+    writer.join().expect("writer join");
+    assert!(
+        follow_file.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&follow_file.stderr)
+    );
+    let follow_out = String::from_utf8_lossy(&follow_file.stdout);
+    assert!(follow_out.contains("initial line"), "out:\n{follow_out}");
+    assert!(
+        follow_out.contains("streamed live token=<REDACTED:api_key>"),
+        "out:\n{follow_out}"
+    );
+    assert!(!follow_out.contains(FAKE_API_KEY));
+
+    // 2. `appsnap logs --follow -- <cmd>` and `appsnap run --follow -- <cmd>` stream child output.
+    let script = format!("echo child-one & echo ERROR token={FAKE_JWT} 1>&2");
+    let follow_cmd = appsnap_cmd(&store)
+        .args(["logs", "--follow", "--quiet", "--", "cmd", "/C", &script])
+        .output()
+        .expect("logs --follow cmd");
+    assert!(
+        follow_cmd.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&follow_cmd.stderr)
+    );
+    let cmd_out = String::from_utf8_lossy(&follow_cmd.stdout);
+    assert!(cmd_out.contains("child-one"), "out:\n{cmd_out}");
+    assert!(cmd_out.contains("<REDACTED:jwt>"), "out:\n{cmd_out}");
+    assert!(!cmd_out.contains(FAKE_JWT));
+
+    let run_follow = appsnap_cmd(&store)
+        .args([
+            "run",
+            "--follow",
+            "--quiet",
+            "--json",
+            "--",
+            "cmd",
+            "/C",
+            "echo ndjson-line",
+        ])
+        .output()
+        .expect("run --follow json");
+    assert!(run_follow.status.success());
+    let ndjson = String::from_utf8_lossy(&run_follow.stdout);
+    let line_json: Value =
+        serde_json::from_str(ndjson.lines().next().expect("ndjson line")).expect("parse ndjson");
+    assert_eq!(line_json["message"], "ndjson-line");
+
+    // 3. `appsnap logs --follow --cdp ... --watch 300` streams mock CDP console/exceptions.
+    let server = MockCdpServer::start();
+    let follow_cdp = appsnap_cmd(&store)
+        .args([
+            "logs",
+            "--cdp",
+            &format!("http://127.0.0.1:{}", server.port),
+            "--follow",
+            "--watch",
+            "300",
+        ])
+        .output()
+        .expect("logs --follow cdp");
+    assert!(
+        follow_cdp.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&follow_cdp.stderr)
+    );
+    let cdp_out = String::from_utf8_lossy(&follow_cdp.stdout);
+    assert!(
+        cdp_out.contains("HTTP 502 from /api/orders/99"),
+        "out:\n{cdp_out}"
+    );
+    server.shutdown();
+}
+
+#[test]
+fn cli_logs_review_regressions_cursor_continuity_flags_redaction_and_no_raw_stderr() {
+    let tmp = TempDir::new().expect("tempdir");
+    let store = tmp.path().join("store");
+    let log_path = tmp.path().join("app.log");
+    fs::write(&log_path, "12:00:00 INFO boot\n").expect("write log");
+
+    // 1. `--no-redact` in `--follow` emits `# [WARNING: redaction disabled]` once at start.
+    let no_redact_follow = appsnap_cmd(&store)
+        .args([
+            "logs",
+            "--log",
+            log_path.to_str().unwrap(),
+            "--follow",
+            "--no-redact",
+            "--watch",
+            "120",
+            "--poll-ms",
+            "30",
+        ])
+        .output()
+        .expect("follow --no-redact");
+    assert!(no_redact_follow.status.success());
+    let no_redact_out = String::from_utf8_lossy(&no_redact_follow.stdout);
+    assert!(
+        no_redact_out.starts_with("# [WARNING: redaction disabled]\n"),
+        "expected warning header at top:\n{no_redact_out}"
+    );
+    assert_eq!(
+        no_redact_out
+            .matches("# [WARNING: redaction disabled]")
+            .count(),
+        1
+    );
+
+    // 2. `appsnap run --follow --out` and `appsnap logs --since-last -- <cmd>` fail clearly.
+    let out_file = tmp.path().join("snap.txt");
+    let bad_run = appsnap_cmd(&store)
+        .args([
+            "run",
+            "--follow",
+            "--out",
+            out_file.to_str().unwrap(),
+            "--",
+            "cmd",
+            "/C",
+            "echo hi",
+        ])
+        .output()
+        .expect("run --follow --out");
+    assert!(!bad_run.status.success());
+    let bad_run_err = String::from_utf8_lossy(&bad_run.stderr);
+    assert!(bad_run_err.contains("--out"), "stderr:\n{bad_run_err}");
+
+    let bad_since = appsnap_cmd(&store)
+        .args(["logs", "--since-last", "--", "cmd", "/C", "echo hi"])
+        .output()
+        .expect("logs --since-last -- cmd");
+    assert!(!bad_since.status.success());
+    let bad_since_err = String::from_utf8_lossy(&bad_since.stderr);
+    assert!(
+        bad_since_err.contains("--since-last"),
+        "stderr:\n{bad_since_err}"
+    );
+
+    // 3. `appsnap logs --follow -- <cmd>` and `appsnap run --follow -- <cmd>` do NOT mirror
+    //    raw unredacted child stderr/stdout even without `--quiet`.
+    let secret_script = format!("echo secret={FAKE_API_KEY} 1>&2");
+    for sub in [["logs", "--follow"], ["run", "--follow"]] {
+        let res = appsnap_cmd(&store)
+            .args([sub[0], sub[1], "--", "cmd", "/C", &secret_script])
+            .output()
+            .expect("follow secret cmd");
+        assert!(res.status.success());
+        let stdout = String::from_utf8_lossy(&res.stdout);
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert!(stdout.contains("<REDACTED:api_key>"), "stdout:\n{stdout}");
+        assert!(!stdout.contains(FAKE_API_KEY), "stdout leaked secret");
+        assert!(
+            !stderr.contains(FAKE_API_KEY),
+            "stderr mirrored raw secret for {sub:?}:\n{stderr}"
+        );
+    }
+
+    // 4. CDP cursor continuity between one-shot `--since-last` and `--follow --since-last`
+    //    (and reverse direction).
+    let server = MockCdpServer::start();
+    let cdp_ep = format!("http://127.0.0.1:{}", server.port);
+
+    let one_shot = appsnap_cmd(&store)
+        .args([
+            "logs",
+            "--cdp",
+            &cdp_ep,
+            "--since-last",
+            "--agent",
+            "cont-agent",
+        ])
+        .output()
+        .expect("one-shot since-last");
+    assert!(one_shot.status.success());
+    let one_shot_out = String::from_utf8_lossy(&one_shot.stdout);
+    assert!(
+        one_shot_out.contains("HTTP 502 from /api/orders/99"),
+        "out:\n{one_shot_out}"
+    );
+    let cursor_json =
+        fs::read_to_string(store.join("cursors").join("cont-agent.json")).expect("read cursor");
+    assert!(
+        cursor_json.contains(&format!(
+            "cdp:ws://127.0.0.1:{}/devtools/page/PAGE-ACME",
+            server.port
+        )),
+        "expected cdp:<ws_endpoint> cursor key, got:\n{cursor_json}"
+    );
+
+    let follow_after = appsnap_cmd(&store)
+        .args([
+            "logs",
+            "--cdp",
+            &cdp_ep,
+            "--follow",
+            "--since-last",
+            "--agent",
+            "cont-agent",
+            "--watch",
+            "160",
+            "--poll-ms",
+            "30",
+        ])
+        .output()
+        .expect("follow after one-shot");
+    assert!(follow_after.status.success());
+    let follow_after_out = String::from_utf8_lossy(&follow_after.stdout);
+    assert!(
+        !follow_after_out.contains("HTTP 502 from /api/orders/99"),
+        "follow --since-last replayed already-seen CDP line:\n{follow_after_out}"
+    );
+
+    // Reverse direction: `--follow --since-last` then one-shot `--since-last` -> `unchanged`.
+    let follow_first = appsnap_cmd(&store)
+        .args([
+            "logs",
+            "--cdp",
+            &cdp_ep,
+            "--follow",
+            "--since-last",
+            "--agent",
+            "cont-agent-rev",
+            "--watch",
+            "160",
+            "--poll-ms",
+            "30",
+        ])
+        .output()
+        .expect("follow first");
+    assert!(follow_first.status.success());
+    assert!(String::from_utf8_lossy(&follow_first.stdout).contains("HTTP 502 from /api/orders/99"));
+
+    let one_shot_after = appsnap_cmd(&store)
+        .args([
+            "logs",
+            "--cdp",
+            &cdp_ep,
+            "--since-last",
+            "--agent",
+            "cont-agent-rev",
+        ])
+        .output()
+        .expect("one-shot after follow");
+    assert!(one_shot_after.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&one_shot_after.stdout).trim(),
+        "unchanged"
+    );
 
     server.shutdown();
 }

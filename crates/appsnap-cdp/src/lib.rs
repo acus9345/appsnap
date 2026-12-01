@@ -19,7 +19,7 @@ pub mod ws;
 
 pub use appsnap_core::{CaptureOptions, Collector, CollectorError, Snapshot, TargetDescriptor};
 pub use client::{CdpClient, CdpEvent, CdpRpcError};
-pub use collector::{CdpCollector, CdpCollectorConfig};
+pub use collector::{CdpCollector, CdpCollectorConfig, CdpLogStream};
 pub use discovery::{
     CdpDiscoveryOptions, CdpTargetInfo, CdpVersionInfo, DEFAULT_CDP_PORTS,
     DEFAULT_PROBE_TIMEOUT_MS, ResolvedCdpTarget, discover_cdp_targets,

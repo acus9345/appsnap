@@ -170,6 +170,18 @@ impl SnapshotStore {
         self.root.join("snapshots")
     }
 
+    /// Returns the log-cursors subdirectory (`<root>/cursors`).
+    #[must_use]
+    pub fn cursors_dir(&self) -> PathBuf {
+        self.root.join("cursors")
+    }
+
+    /// Returns a shared handle to the store's clock.
+    #[must_use]
+    pub fn clock(&self) -> Arc<dyn Clock> {
+        Arc::clone(&self.clock)
+    }
+
     /// Atomically persists `<timestamp>-<slug>.json` and `<timestamp>-<slug>.txt`.
     pub fn save(
         &self,
@@ -326,26 +338,34 @@ impl SnapshotStore {
 
         let mut report = GcReport::default();
 
-        // Clean up orphaned temporary files created by crashed writes.
-        for entry in fs::read_dir(&dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            let file_type = entry.file_type()?;
-            if !file_type.is_file() {
-                continue;
-            }
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if name.starts_with(".tmp-") {
-                let meta = entry.metadata()?;
-                let modified: DateTime<Utc> =
-                    meta.modified().map(DateTime::<Utc>::from).unwrap_or(now);
-                if now.signed_duration_since(modified) > Duration::hours(1)
-                    && fs::remove_file(&path).is_ok()
-                {
-                    report.removed_files += 1;
-                    report.freed_bytes += meta.len();
+        // Clean up orphaned temporary files created by crashed writes in snapshots/ and cursors/.
+        let cursors_dir = self.cursors_dir();
+        let cursors_is_dir =
+            fs::symlink_metadata(&cursors_dir).is_ok_and(|m| m.file_type().is_dir());
+        for tmp_dir in [Some(&dir), cursors_is_dir.then_some(&cursors_dir)]
+            .into_iter()
+            .flatten()
+        {
+            for entry in fs::read_dir(tmp_dir)? {
+                let entry = entry?;
+                let path = entry.path();
+                let file_type = entry.file_type()?;
+                if !file_type.is_file() {
+                    continue;
+                }
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if name.starts_with(".tmp-") {
+                    let meta = entry.metadata()?;
+                    let modified: DateTime<Utc> =
+                        meta.modified().map(DateTime::<Utc>::from).unwrap_or(now);
+                    if now.signed_duration_since(modified) > Duration::hours(1)
+                        && fs::remove_file(&path).is_ok()
+                    {
+                        report.removed_files += 1;
+                        report.freed_bytes += meta.len();
+                    }
                 }
             }
         }
@@ -497,7 +517,7 @@ fn parse_stem(stem: &str) -> Option<(DateTime<Utc>, String)> {
 }
 
 /// Atomically writes `bytes` to `dest` via a sibling temporary file + `sync_all` + rename.
-fn write_file_atomic(dest: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+pub(crate) fn write_file_atomic(dest: &Path, bytes: &[u8]) -> Result<(), StoreError> {
     let parent = dest
         .parent()
         .ok_or_else(|| StoreError::InvalidPath(dest.display().to_string()))?;

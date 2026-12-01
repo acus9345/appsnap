@@ -314,7 +314,8 @@ fn handshake_ping_and_tools_list() {
             "appsnap_targets",
             "appsnap_see",
             "appsnap_capture",
-            "appsnap_diff"
+            "appsnap_diff",
+            "appsnap_logs"
         ]
     );
     for tool in tools {
@@ -773,6 +774,9 @@ fn strict_jsonrpc_errors_and_tool_validation() {
         (12, "appsnap_see", json!({ "bogus_key": true })),
         (13, "appsnap_diff", json!({ "old": "snap1" })),
         (14, "appsnap_targets", json!({ "cdp_ports": [0] })),
+        (15, "appsnap_logs", json!({ "agent_id": "../evil" })),
+        (16, "appsnap_logs", json!({ "agent_id": "   " })),
+        (17, "appsnap_logs", json!({ "bogus_key": true })),
     ] {
         let resp = server
             .handle_value(json!({
@@ -1000,4 +1004,172 @@ fn targets_empty_hint_pid_dedup_and_cdp_adr006_refusal() {
         .unwrap();
     assert_eq!(denied_cdp["result"]["isError"], true);
     assert!(extract_tool_text(&denied_cdp).contains("ADR-006"));
+}
+
+#[test]
+fn appsnap_logs_since_last_unchanged_incremental_per_agent_and_redaction() {
+    let dir = TempDir::new().unwrap();
+    let store = SnapshotStore::new(dir.path().to_path_buf());
+    let snap = sample_snapshot("2026-12-01T00:00:00Z");
+    let backend = MockBackend::new(vec![], snap.clone());
+    let mut server = McpServer::new(&backend, &store);
+
+    // 1. First `appsnap_logs(since_last=true)` returns initial lines, redacted.
+    let first = server
+        .handle_value(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "appsnap_logs",
+                "arguments": {
+                    "target": "Acme Dashboard",
+                    "since_last": true,
+                    "agent_id": "agent-1"
+                }
+            }
+        }))
+        .unwrap();
+    assert_ne!(first["result"]["isError"], true);
+    let first_text = extract_tool_text(&first);
+    assert!(first_text.contains("[logs]"), "first:\n{first_text}");
+    assert!(first_text.contains("GET /api/orders -> 200"));
+    assert!(
+        first_text.contains("<REDACTED:jwt>"),
+        "first:\n{first_text}"
+    );
+    assert!(!first_text.contains("abcDEF123456"));
+
+    // 2. Two calls in a row with no new output both return literal `unchanged`.
+    for id in [2, 3] {
+        let same = server
+            .handle_value(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {
+                    "name": "appsnap_logs",
+                    "arguments": {
+                        "target": "Acme Dashboard",
+                        "since_last": true,
+                        "agent_id": "agent-1"
+                    }
+                }
+            }))
+            .unwrap();
+        assert_eq!(extract_tool_text(&same), "unchanged");
+    }
+
+    // 3. JSON mode when unchanged reports `unchanged: true` with empty entries.
+    let same_json = server
+        .handle_value(json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "appsnap_logs",
+                "arguments": {
+                    "target": "Acme Dashboard",
+                    "since_last": true,
+                    "agent_id": "agent-1",
+                    "json": true
+                }
+            }
+        }))
+        .unwrap();
+    let same_payload: Value = serde_json::from_str(extract_tool_text(&same_json)).unwrap();
+    assert_eq!(same_payload["unchanged"], true);
+    assert_eq!(same_payload["logs"]["entries"].as_array().unwrap().len(), 0);
+
+    // 4. Append a new log entry -> agent-1 gets ONLY that new entry.
+    let mut updated = snap.clone();
+    updated.logs.entries.push(LogEntry {
+        timestamp: Some("14:02:15.000".into()),
+        level: LogLevel::Error,
+        source: "console".into(),
+        message: "New failure sk-liveapikey1234567890abcdef".into(),
+        location: None,
+    });
+    backend.set_snapshot(updated);
+
+    let delta = server
+        .handle_value(json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "appsnap_logs",
+                "arguments": {
+                    "target": "Acme Dashboard",
+                    "since_last": true,
+                    "agent_id": "agent-1"
+                }
+            }
+        }))
+        .unwrap();
+    let delta_text = extract_tool_text(&delta);
+    assert!(delta_text.contains("New failure"), "delta:\n{delta_text}");
+    assert!(
+        delta_text.contains("<REDACTED:api_key>"),
+        "delta:\n{delta_text}"
+    );
+    assert!(!delta_text.contains("sk-liveapikey1234567890abcdef"));
+    assert!(
+        !delta_text.contains("GET /api/orders -> 200"),
+        "old line must not repeat:\n{delta_text}"
+    );
+
+    // 5. A second agent (`agent-2`) has an independent cursor and gets all 3 lines.
+    let agent2 = server
+        .handle_value(json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "appsnap_logs",
+                "arguments": {
+                    "target": "Acme Dashboard",
+                    "since_last": true,
+                    "agent_id": "agent-2"
+                }
+            }
+        }))
+        .unwrap();
+    let agent2_text = extract_tool_text(&agent2);
+    assert!(agent2_text.contains("GET /api/orders -> 200"));
+    assert!(agent2_text.contains("New failure"));
+
+    // 6. `since_last: false` returns full snapshot logs without advancing cursor.
+    let full_logs = server
+        .handle_value(json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "appsnap_logs",
+                "arguments": {
+                    "target": "Acme Dashboard",
+                    "since_last": false
+                }
+            }
+        }))
+        .unwrap();
+    let full_text = extract_tool_text(&full_logs);
+    assert!(full_text.contains("GET /api/orders -> 200"));
+    assert!(full_text.contains("New failure"));
+
+    // 7. ADR-006 denylist blocks denied target / log_paths.
+    let denied = server
+        .handle_value(json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": {
+                "name": "appsnap_logs",
+                "arguments": { "log_paths": [r"C:\Users\User\Tools\sing-box\proxy.log"] }
+            }
+        }))
+        .unwrap();
+    assert_eq!(denied["result"]["isError"], true);
+    assert!(extract_tool_text(&denied).contains("ADR-006"));
 }

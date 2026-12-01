@@ -21,7 +21,8 @@ pub mod uia;
 pub use appsnap_core::{CaptureOptions, Collector, CollectorError, Snapshot, TargetDescriptor};
 pub use collector::{NativeCollector, NativeTarget};
 pub use logs::{
-    ChildLogBuffer, DEFAULT_LOG_TAIL_BYTES, ManagedChild, collect_log_files, parse_log_line,
+    ChildLogBuffer, ChildLogRead, DEFAULT_LOG_TAIL_BYTES, IncrementalFileRead, ManagedChild,
+    collect_log_files, collect_log_files_incremental, parse_log_line, read_log_file_incremental,
     spawn_managed_child, spawn_managed_child_with_sinks, tail_log_file,
 };
 pub use metrics::{

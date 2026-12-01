@@ -5,11 +5,13 @@ use std::path::PathBuf;
 use appsnap_core::{
     CaptureOptions, DEFAULT_BUDGET_CHARS, DEFAULT_GC_MAX_AGE_DAYS, DEFAULT_TIMEOUT_MS, SectionMask,
 };
-use appsnap_mcp::CaptureRequest;
+use appsnap_mcp::{CaptureRequest, LogsRequest};
 use clap::{Args, Parser, Subcommand};
 
 /// Default GC storage cap in MiB (`200`).
 pub const DEFAULT_GC_MAX_MB: u64 = 200;
+/// Default poll interval in milliseconds for `appsnap logs --follow`.
+pub const DEFAULT_FOLLOW_POLL_MS: u64 = 100;
 
 /// Capture a running app's whole state (UI tree, logs, network, storage) as one
 /// compact, redacted, diffable text file for AI agents.
@@ -46,6 +48,9 @@ pub enum Command {
     /// Spawn a command, tee stdout/stderr into `[logs]`, and snapshot on `--watch` or exit.
     Run(RunArgs),
 
+    /// Stream (`--follow`) or incrementally read (`--since-last`) `[logs]` from CDP, files, or a command.
+    Logs(LogsArgs),
+
     /// List recently saved snapshots in the local store.
     History(HistoryArgs),
 
@@ -55,7 +60,7 @@ pub enum Command {
     /// Sample or follow process-tree metrics (`[metrics]`), reporting meaningful changes.
     Metrics(MetricsArgs),
 
-    /// Start the stdio JSON-RPC 2.0 MCP server (`appsnap_targets`, `appsnap_see`, `appsnap_capture`, `appsnap_diff`).
+    /// Start the stdio JSON-RPC 2.0 MCP server (`appsnap_targets`, `appsnap_see`, `appsnap_capture`, `appsnap_diff`, `appsnap_logs`).
     Mcp,
 }
 
@@ -308,9 +313,124 @@ pub struct RunArgs {
     #[arg(long = "quiet")]
     pub quiet: bool,
 
+    /// Stream incremental `[logs]` lines as the child runs instead of waiting for exit.
+    #[arg(long = "follow")]
+    pub follow: bool,
+
     /// Command and arguments to execute (pass after `--`).
     #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
     pub command: Vec<String>,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct LogsArgs {
+    /// Target selector: window title substring, `cdp:<query>`, `http://`/`ws://`, target ID, or exe name.
+    pub target: Option<String>,
+
+    /// Explicit CDP endpoint (`port`, `host:port`, `http://...`, or `ws://...`).
+    #[arg(long = "cdp", value_name = "ENDPOINT")]
+    pub cdp: Option<String>,
+
+    /// Explicitly allow non-loopback CDP hosts (disabled by default).
+    #[arg(long = "allow-remote-cdp")]
+    pub allow_remote_cdp: bool,
+
+    /// Explicit native OS process ID.
+    #[arg(long = "pid", value_name = "PID", value_parser = parse_nonzero_u32)]
+    pub pid: Option<u32>,
+
+    /// Local log file path to tail into `[logs]` (repeatable).
+    #[arg(long = "log", alias = "log-path", value_name = "PATH")]
+    pub log_paths: Vec<PathBuf>,
+
+    /// Stream new log lines as they arrive.
+    #[arg(long = "follow")]
+    pub follow: bool,
+
+    /// Return only new log lines since this agent's previous call (or `unchanged`).
+    #[arg(long = "since-last")]
+    pub since_last: bool,
+
+    /// Agent identifier for per-agent cursor persistence under `~/.appsnap/cursors/`.
+    #[arg(long = "agent", env = "APPSNAP_AGENT", value_name = "ID")]
+    pub agent: Option<String>,
+
+    /// In one-shot/`--since-last`: ms to collect CDP events; in `--follow`: exit after ms (`0` = until exit/Ctrl+C).
+    #[arg(long = "watch", default_value_t = 0, value_name = "MS")]
+    pub watch_ms: u64,
+
+    /// Poll interval in milliseconds for `--follow` mode.
+    #[arg(
+        long = "poll-ms",
+        default_value_t = DEFAULT_FOLLOW_POLL_MS,
+        value_name = "MS",
+        value_parser = parse_nonzero_u64
+    )]
+    pub poll_ms: u64,
+
+    /// Per-collector timeout in milliseconds.
+    #[arg(
+        long = "timeout",
+        default_value_t = DEFAULT_TIMEOUT_MS,
+        value_name = "MS",
+        value_parser = parse_nonzero_u64
+    )]
+    pub timeout_ms: u64,
+
+    /// Character budget for rendered `[logs]` output.
+    #[arg(
+        long = "budget",
+        default_value_t = DEFAULT_BUDGET_CHARS,
+        value_name = "CHARS",
+        value_parser = parse_nonzero_usize
+    )]
+    pub budget: usize,
+
+    /// Disable character budget truncation.
+    #[arg(long = "full")]
+    pub full: bool,
+
+    /// Output JSON (`LogBatch` or NDJSON `LogEntry` lines in `--follow`).
+    #[arg(long = "json")]
+    pub json: bool,
+
+    /// Disable secret value redaction.
+    #[arg(long = "no-redact")]
+    pub no_redact: bool,
+
+    /// Do not mirror child stdout/stderr to stderr when running `-- <cmd>`.
+    #[arg(long = "quiet")]
+    pub quiet: bool,
+
+    /// Optional command and arguments to run and follow (pass after `--`).
+    #[arg(last = true, allow_hyphen_values = true)]
+    pub command: Vec<String>,
+}
+
+impl LogsArgs {
+    /// Returns the effective character budget (`None` when `--full` is set).
+    #[must_use]
+    pub fn budget_chars(&self) -> Option<usize> {
+        if self.full { None } else { Some(self.budget) }
+    }
+
+    /// Converts CLI flags into a [`LogsRequest`].
+    #[must_use]
+    pub fn to_logs_request(&self) -> LogsRequest {
+        LogsRequest {
+            target: self.target.clone(),
+            cdp_endpoint: self.cdp.clone(),
+            allow_remote_cdp: self.allow_remote_cdp,
+            pid: self.pid,
+            log_paths: self.log_paths.clone(),
+            since_last: self.since_last,
+            agent_id: self.agent.clone(),
+            watch_ms: self.watch_ms,
+            budget_chars: self.budget_chars(),
+            redact: !self.no_redact,
+            timeout_ms: self.timeout_ms,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Args)]

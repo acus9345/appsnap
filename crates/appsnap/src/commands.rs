@@ -1,5 +1,6 @@
 //! Subcommand handlers for `appsnap`.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
@@ -7,24 +8,29 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use appsnap_cdp::CdpLogStream;
 use appsnap_core::{
-    CaptureOptions, CollectorError, GcPolicy, GcReport, HistoryEntry, LogLevel, MAX_FRAME_BYTES,
-    MetricsAggregator, MetricsFollowConfig, MetricsSection, RenderOptions, SectionMask, Snapshot,
-    SnapshotStore, StoreError, TargetDescriptor, denylist, diff_snapshots, diff_text_lines,
-    format_bytes, redact_snapshot, redact_text, render_diff, render_json, render_text,
+    CaptureOptions, CollectorError, FileCursorState, GcPolicy, GcReport, HistoryEntry, LogBatch,
+    LogCursorStore, LogEntry, LogLevel, LogsSection, MAX_FRAME_BYTES, MAX_LOG_ENTRIES,
+    MAX_VALUE_RENDER_CHARS, MetricsAggregator, MetricsFollowConfig, MetricsSection, RenderOptions,
+    SectionMask, Snapshot, SnapshotStore, StoreError, StreamCursorState, TargetDescriptor,
+    denylist, diff_snapshots, diff_text_lines, enforce_logs_cap, format_bytes, format_log_line,
+    normalize_cursor_path_key, redact_logs_section, redact_snapshot, redact_text, render_diff,
+    render_json, render_logs_text_with_warning, render_text, sanitize_agent_id,
+    select_budgeted_log_indices,
 };
-use appsnap_mcp::{McpBackend, McpError, serve_stdio};
+use appsnap_mcp::{LogsRequest, McpBackend, McpError, serve_stdio};
 use appsnap_native::{
     ChildLogBuffer, DEFAULT_METRICS_INTERVAL_MS, FollowMetricsOptions, ManagedChild,
-    OsProcessSampler, ProcessTreeSampler, collect_metrics_window, follow_metrics_for_pid,
-    spawn_managed_child_with_sinks,
+    OsProcessSampler, ProcessTreeSampler, collect_log_files_incremental, collect_metrics_window,
+    follow_metrics_for_pid, spawn_managed_child_with_sinks,
 };
 use serde_json::json;
 use thiserror::Error;
 
 use crate::cli::{
-    CaptureArgs, Cli, Command, DiffArgs, GcArgs, HistoryArgs, MetricsArgs, RunArgs, SeeArgs,
-    TargetsArgs, parse_cdp_ports, parse_sections_arg,
+    CaptureArgs, Cli, Command, DiffArgs, GcArgs, HistoryArgs, LogsArgs, MetricsArgs, RunArgs,
+    SeeArgs, TargetsArgs, parse_cdp_ports, parse_sections_arg,
 };
 use crate::router::{AppSnapBackend, ManagedChildCapture, resolve_metrics_target};
 
@@ -75,6 +81,7 @@ pub fn execute_with_writer<W: io::Write>(cli: Cli, writer: &mut W) -> Result<(),
         Command::Diff(args) => cmd_diff(args, &store, writer),
         Command::Targets(args) => cmd_targets(args, &backend, writer),
         Command::Run(args) => cmd_run(args, &backend, &store, writer),
+        Command::Logs(args) => cmd_logs(args, &backend, &store, writer),
         Command::History(args) => cmd_history(args, &store, writer),
         Command::Gc(args) => cmd_gc(args, &store, writer),
         Command::Metrics(args) => cmd_metrics(args, writer),
@@ -298,6 +305,11 @@ fn cmd_run<W: io::Write>(
     store: &SnapshotStore,
     writer: &mut W,
 ) -> Result<(), CliError> {
+    if args.follow && args.out.is_some() {
+        return Err(CliError::Usage(
+            "--out cannot be used with --follow (follow mode streams to stdout)".to_string(),
+        ));
+    }
     if let Some(ref out_path) = args.out {
         denylist::check_path(out_path)?;
     }
@@ -338,7 +350,9 @@ fn cmd_run<W: io::Write>(
 
     // When the snapshot is emitted to stdout (no `--out`), tee child stdout to
     // stderr so stdout remains a clean `.appsnap.txt` or JSON document.
-    let (stdout_sink, stderr_sink): (TeeSink, TeeSink) = if args.quiet {
+    // Never mirror raw unredacted child output during `--follow` (lines are
+    // already formatted and redacted on stdout).
+    let (stdout_sink, stderr_sink): (TeeSink, TeeSink) = if args.quiet || args.follow {
         (None, None)
     } else if args.out.is_some() {
         (Some(Box::new(io::stdout())), Some(Box::new(io::stderr())))
@@ -355,6 +369,37 @@ fn cmd_run<W: io::Write>(
         buffer.clone(),
     )?;
     let child_pid = child.pid();
+
+    if args.follow {
+        let mut cdp_stream = if let Some(ref ep) = args.cdp {
+            let req = LogsRequest {
+                cdp_endpoint: Some(ep.clone()),
+                allow_remote_cdp: args.allow_remote_cdp,
+                timeout_ms: args.timeout_ms,
+                ..LogsRequest::default()
+            };
+            backend.open_cdp_log_stream(&req)?
+        } else {
+            None
+        };
+        let watch_dur = (args.watch_ms > 0).then(|| Duration::from_millis(args.watch_ms));
+        follow_child_logs(
+            &mut child,
+            &buffer,
+            &args.log_paths,
+            cdp_stream.as_mut(),
+            watch_dur,
+            Duration::from_millis(100),
+            options.redact,
+            options.budget_chars,
+            args.json,
+            writer,
+        )?;
+        if let Some(stream) = cdp_stream {
+            stream.close();
+        }
+        return Ok(());
+    }
 
     let (alive, exit_code, sampled_metrics) = if args.watch_ms > 0 {
         wait_child_with_metrics(
@@ -440,6 +485,490 @@ fn cmd_run<W: io::Write>(
         writeln!(writer, "{rendered_txt}")?;
     }
 
+    Ok(())
+}
+
+fn cmd_logs<W: io::Write>(
+    args: LogsArgs,
+    backend: &AppSnapBackend,
+    store: &SnapshotStore,
+    writer: &mut W,
+) -> Result<(), CliError> {
+    if let Some(ref agent) = args.agent {
+        if agent.trim().is_empty() {
+            return Err(CliError::Usage("--agent must not be empty".to_string()));
+        }
+        sanitize_agent_id(agent)?;
+    }
+
+    if !args.command.is_empty() {
+        if args.target.is_some() {
+            return Err(CliError::Usage(
+                "cannot specify both a positional target and `-- <command>`".to_string(),
+            ));
+        }
+        return cmd_logs_command(args, backend, writer);
+    }
+
+    let request = args.to_logs_request();
+    if args.follow {
+        return follow_external_logs(&args, &request, backend, store, writer);
+    }
+
+    let batch = backend.collect_logs(&request, store)?;
+    if args.json {
+        writeln!(writer, "{}", serde_json::to_string_pretty(&batch)?)?;
+        return Ok(());
+    }
+
+    if request.since_last && batch.logs.entries.is_empty() {
+        writeln!(writer, "unchanged")?;
+        return Ok(());
+    }
+
+    let rendered = render_logs_text_with_warning(
+        &batch.logs,
+        batch.redacted,
+        batch.reset_reason.as_deref(),
+        request.budget_chars,
+        MAX_VALUE_RENDER_CHARS,
+    );
+    writeln!(writer, "{rendered}")?;
+    Ok(())
+}
+
+fn cmd_logs_command<W: io::Write>(
+    args: LogsArgs,
+    backend: &AppSnapBackend,
+    writer: &mut W,
+) -> Result<(), CliError> {
+    if args.since_last {
+        return Err(CliError::Usage(
+            "--since-last cannot be combined with `-- <command>` (spawned commands have no persistent cursor)"
+                .to_string(),
+        ));
+    }
+
+    let (program, child_args) = args
+        .command
+        .split_first()
+        .ok_or_else(|| CliError::Usage("missing command after `--`".to_string()))?;
+
+    for p in &args.log_paths {
+        denylist::check_path(p)?;
+    }
+    if let Some(ref ep) = args.cdp
+        && denylist::is_denied_text(ep)
+    {
+        return Err(CliError::Collector(CollectorError::DeniedTarget {
+            target: ep.clone(),
+            reason: "protected by ADR-006 proxy denylist".to_string(),
+        }));
+    }
+
+    // Never mirror raw unredacted child output to stderr in `appsnap logs -- <cmd>`.
+    let buffer = ChildLogBuffer::default();
+    let mut child =
+        spawn_managed_child_with_sinks(program, child_args, None, None, buffer.clone())?;
+    let request = args.to_logs_request();
+    let mut cdp_stream = if args.cdp.is_some() {
+        backend.open_cdp_log_stream(&request)?
+    } else {
+        None
+    };
+
+    if args.follow {
+        let watch_dur = (args.watch_ms > 0).then(|| Duration::from_millis(args.watch_ms));
+        follow_child_logs(
+            &mut child,
+            &buffer,
+            &args.log_paths,
+            cdp_stream.as_mut(),
+            watch_dur,
+            Duration::from_millis(args.poll_ms),
+            request.redact,
+            request.budget_chars,
+            args.json,
+            writer,
+        )?;
+        if let Some(stream) = cdp_stream {
+            stream.close();
+        }
+        return Ok(());
+    }
+
+    if args.watch_ms > 0 {
+        if child
+            .wait_timeout(Duration::from_millis(args.watch_ms))?
+            .is_none()
+        {
+            let _ = child.kill();
+        }
+    } else {
+        let _ = child.wait()?;
+    }
+
+    let mut entries = buffer.snapshot_entries().0;
+    let mut total = buffer.total_count();
+    let mut truncated = entries.len() < total;
+    if !args.log_paths.is_empty() {
+        let mut cursors = BTreeMap::new();
+        let (file_entries, file_total, file_trunc, _) =
+            collect_log_files_incremental(&args.log_paths, &mut cursors, MAX_LOG_ENTRIES)?;
+        entries.extend(file_entries);
+        total = total.saturating_add(file_total);
+        truncated |= file_trunc;
+    }
+    if let Some(ref mut stream) = cdp_stream {
+        entries.extend(stream.poll(Duration::from_millis(50))?);
+    }
+    if let Some(stream) = cdp_stream {
+        stream.close();
+    }
+
+    let logs = LogsSection {
+        entries,
+        total_count: Some(total),
+        truncated,
+    };
+    let batch = LogBatch::from_section(
+        request.effective_agent_id(),
+        format!("cmd:{program}"),
+        logs,
+        request.redact,
+        None,
+    );
+
+    if args.json {
+        writeln!(writer, "{}", serde_json::to_string_pretty(&batch)?)?;
+    } else {
+        writeln!(
+            writer,
+            "{}",
+            render_logs_text_with_warning(
+                &batch.logs,
+                batch.redacted,
+                batch.reset_reason.as_deref(),
+                request.budget_chars,
+                MAX_VALUE_RENDER_CHARS,
+            )
+        )?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn follow_child_logs<W: io::Write>(
+    child: &mut appsnap_native::ManagedChild,
+    buffer: &ChildLogBuffer,
+    log_paths: &[PathBuf],
+    mut cdp_stream: Option<&mut CdpLogStream>,
+    watch_duration: Option<Duration>,
+    poll_interval: Duration,
+    redact: bool,
+    budget_chars: Option<usize>,
+    json: bool,
+    writer: &mut W,
+) -> Result<(), CliError> {
+    if !json && !redact {
+        writeln!(writer, "# [WARNING: redaction disabled]")?;
+        writer.flush()?;
+    }
+
+    let deadline = watch_duration.map(|d| Instant::now() + d);
+    let mut child_cursor = 0usize;
+    let mut file_cursors: BTreeMap<String, FileCursorState> = BTreeMap::new();
+
+    loop {
+        let loop_start = Instant::now();
+        let exited = child.try_wait()?.is_some();
+        if exited {
+            child.join_io();
+        }
+
+        let read = buffer.read_since(child_cursor);
+        child_cursor = read.next_cursor;
+        let mut entries = read.entries;
+        let mut resets = Vec::new();
+        if read.dropped > 0 {
+            resets.push(format!(
+                "child log buffer dropped {} older lines",
+                read.dropped
+            ));
+        }
+
+        if !log_paths.is_empty() {
+            let (file_entries, _, _, file_resets) =
+                collect_log_files_incremental(log_paths, &mut file_cursors, MAX_LOG_ENTRIES)?;
+            entries.extend(file_entries);
+            resets.extend(file_resets);
+        }
+
+        if let Some(stream) = cdp_stream.as_deref_mut() {
+            let wait = if entries.is_empty() && !exited {
+                remaining_poll_wait(deadline, poll_interval)
+            } else {
+                Duration::ZERO
+            };
+            entries.extend(stream.poll(wait)?);
+            if stream.is_closed() {
+                cdp_stream = None;
+            }
+        }
+
+        if !entries.is_empty() || !resets.is_empty() {
+            emit_follow_batch(writer, &entries, &resets, redact, budget_chars, json)?;
+        }
+
+        if exited {
+            break;
+        }
+        if let Some(dl) = deadline
+            && Instant::now() >= dl
+        {
+            let _ = child.kill();
+            let tail = buffer.read_since(child_cursor);
+            if !tail.entries.is_empty() {
+                emit_follow_batch(writer, &tail.entries, &[], redact, budget_chars, json)?;
+            }
+            break;
+        }
+        sleep_remaining_poll_interval(loop_start, deadline, poll_interval);
+    }
+
+    Ok(())
+}
+
+fn follow_external_logs<W: io::Write>(
+    args: &LogsArgs,
+    request: &LogsRequest,
+    backend: &AppSnapBackend,
+    store: &SnapshotStore,
+    writer: &mut W,
+) -> Result<(), CliError> {
+    let mut cdp_stream = backend.open_cdp_log_stream(request)?;
+    if cdp_stream.is_none() && request.log_paths.is_empty() {
+        return Err(CliError::Collector(CollectorError::TargetNotFound(
+            "no streamable log source found; pass --cdp <endpoint>, --log <path>, or -- <cmd>"
+                .to_string(),
+        )));
+    }
+
+    if !args.json && !request.redact {
+        writeln!(writer, "# [WARNING: redaction disabled]")?;
+        writer.flush()?;
+    }
+
+    let agent_id = request.effective_agent_id().to_string();
+    let cursor_store = LogCursorStore::from_snapshot_store(store);
+    let mut cursor_file = if request.since_last {
+        cursor_store.load(&agent_id)?
+    } else {
+        appsnap_core::AgentCursorFile::new(&agent_id, "")
+    };
+
+    let cdp_stream_key = cdp_stream.as_ref().map(CdpLogStream::stream_key);
+    let mut cdp_initial_replay_pending = cdp_stream.is_some();
+    let mut seen_files: BTreeMap<String, bool> = BTreeMap::new();
+
+    let poll_interval = Duration::from_millis(args.poll_ms);
+    let deadline =
+        (args.watch_ms > 0).then(|| Instant::now() + Duration::from_millis(args.watch_ms));
+
+    loop {
+        let loop_start = Instant::now();
+        let mut entries = Vec::new();
+        let mut resets = Vec::new();
+        let mut cursor_dirty = false;
+
+        if let Some(ref mut stream) = cdp_stream {
+            let wait = if cdp_initial_replay_pending {
+                remaining_poll_wait(deadline, poll_interval.max(Duration::from_millis(50)))
+            } else {
+                remaining_poll_wait(deadline, poll_interval)
+            };
+            let mut cdp_entries = stream.poll(wait)?;
+            if stream.is_closed()
+                && let Some(closed_stream) = cdp_stream.take()
+            {
+                closed_stream.close();
+            }
+            if request.redact {
+                let mut sec = LogsSection {
+                    entries: cdp_entries,
+                    total_count: None,
+                    truncated: false,
+                };
+                redact_logs_section(&mut sec);
+                cdp_entries = sec.entries;
+            }
+
+            if request.since_last {
+                if let Some(ref key) = cdp_stream_key {
+                    let st = cursor_file
+                        .streams
+                        .entry(key.clone())
+                        .or_insert_with(|| StreamCursorState::new(key.clone()));
+                    if cdp_initial_replay_pending {
+                        cdp_entries = st.advance(&cdp_entries);
+                    } else if !cdp_entries.is_empty() {
+                        st.record(&cdp_entries);
+                    }
+                    if !cdp_entries.is_empty() {
+                        cursor_dirty = true;
+                    }
+                }
+            }
+            cdp_initial_replay_pending = false;
+            entries.extend(cdp_entries);
+        }
+
+        if !request.log_paths.is_empty() {
+            for path in &request.log_paths {
+                let key = normalize_cursor_path_key(path);
+                let prev = cursor_file.files.get(&key);
+                match appsnap_native::read_log_file_incremental(
+                    path,
+                    prev,
+                    MAX_LOG_ENTRIES,
+                    appsnap_native::DEFAULT_LOG_TAIL_BYTES,
+                ) {
+                    Ok(read) => {
+                        seen_files.insert(key.clone(), true);
+                        if let Some(reason) = read.reset_reason {
+                            resets.push(reason);
+                            cursor_dirty = true;
+                        }
+                        if !read.entries.is_empty()
+                            || cursor_file.files.get(&key) != Some(&read.next_cursor)
+                        {
+                            cursor_file.files.insert(key, read.next_cursor);
+                            cursor_dirty = true;
+                        }
+                        entries.extend(read.entries);
+                    }
+                    Err(CollectorError::Io(ref io_err))
+                        if io_err.kind() == io::ErrorKind::NotFound
+                            && seen_files.get(&key).copied().unwrap_or(false) =>
+                    {
+                        // Transient gap while log file is being rotated; wait for next poll.
+                    }
+                    Err(err) => return Err(CliError::Collector(err)),
+                }
+            }
+        }
+
+        if !entries.is_empty() || !resets.is_empty() {
+            emit_follow_batch(
+                writer,
+                &entries,
+                &resets,
+                request.redact,
+                request.budget_chars,
+                args.json,
+            )?;
+        }
+
+        if request.since_last && cursor_dirty {
+            cursor_store.save(&mut cursor_file)?;
+        }
+
+        if let Some(dl) = deadline
+            && Instant::now() >= dl
+        {
+            break;
+        }
+        if request.log_paths.is_empty() && cdp_stream.is_none() {
+            break;
+        }
+        sleep_remaining_poll_interval(loop_start, deadline, poll_interval);
+    }
+
+    if let Some(stream) = cdp_stream {
+        stream.close();
+    }
+    Ok(())
+}
+
+fn sleep_remaining_poll_interval(
+    loop_start: Instant,
+    deadline: Option<Instant>,
+    poll_interval: Duration,
+) {
+    let elapsed = loop_start.elapsed();
+    if elapsed < poll_interval {
+        let sleep_dur = remaining_poll_wait(deadline, poll_interval - elapsed);
+        if !sleep_dur.is_zero() {
+            std::thread::sleep(sleep_dur);
+        }
+    }
+}
+
+fn remaining_poll_wait(deadline: Option<Instant>, poll_interval: Duration) -> Duration {
+    match deadline {
+        Some(dl) => dl
+            .saturating_duration_since(Instant::now())
+            .min(poll_interval),
+        None => poll_interval,
+    }
+}
+
+fn emit_follow_batch<W: io::Write>(
+    writer: &mut W,
+    entries: &[LogEntry],
+    reset_reasons: &[String],
+    redact: bool,
+    budget_chars: Option<usize>,
+    json: bool,
+) -> Result<(), CliError> {
+    let mut section = LogsSection {
+        entries: entries.to_vec(),
+        total_count: Some(entries.len()),
+        truncated: false,
+    };
+    enforce_logs_cap(&mut section);
+    if redact {
+        redact_logs_section(&mut section);
+    }
+
+    if json {
+        for entry in &section.entries {
+            writeln!(writer, "{}", serde_json::to_string(entry)?)?;
+        }
+        writer.flush()?;
+        return Ok(());
+    }
+
+    let mut remaining_budget = budget_chars;
+    for reason in reset_reasons {
+        let line = format!("warn: {reason}");
+        if let Some(budget) = remaining_budget {
+            let line_chars = line.chars().count() + 1;
+            if line_chars >= budget {
+                let clamped: String = line.chars().take(budget).collect();
+                writeln!(writer, "{clamped}")?;
+                remaining_budget = Some(0);
+                break;
+            }
+            remaining_budget = Some(budget - line_chars);
+        }
+        writeln!(writer, "{line}")?;
+    }
+    if !section.entries.is_empty() && remaining_budget != Some(0) {
+        let (selected, omitted) =
+            select_budgeted_log_indices(&section, remaining_budget, MAX_VALUE_RENDER_CHARS);
+        for idx in selected {
+            writeln!(
+                writer,
+                "{}",
+                format_log_line(&section.entries[idx], MAX_VALUE_RENDER_CHARS)
+            )?;
+        }
+        if omitted > 0 {
+            writeln!(writer, "... (+{omitted} omitted; use --full)")?;
+        }
+    }
+    writer.flush()?;
     Ok(())
 }
 
