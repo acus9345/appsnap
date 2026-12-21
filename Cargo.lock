@@ -72,7 +72,7 @@ dependencies = [
 
 [[package]]
 name = "appsnap"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "appsnap-cdp",
  "appsnap-core",
@@ -86,7 +86,7 @@ dependencies = [
 
 [[package]]
 name = "appsnap-cdp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "appsnap-core",
  "chrono",
@@ -97,7 +97,7 @@ dependencies = [
 
 [[package]]
 name = "appsnap-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "dirs",
@@ -110,7 +110,7 @@ dependencies = [
 
 [[package]]
 name = "appsnap-mcp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "appsnap-core",
  "serde",
@@ -121,7 +121,7 @@ dependencies = [
 
 [[package]]
 name = "appsnap-native"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "appsnap-core",
  "chrono",
