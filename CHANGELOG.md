@@ -6,6 +6,8 @@ and this project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-25
+
 ### Added
 
 - **`appsnap logs`**: `--follow` streams new log lines from CDP, `--log` files or a command's output; `--since-last` returns only the lines added since this agent's previous call, or `unchanged`. Each agent has its own cursor in `~/.appsnap/cursors/`, set with `--agent <id>` or `APPSNAP_AGENT`, which resets when a file is truncated or rotated. Lines are redacted by default.
