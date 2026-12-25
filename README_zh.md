@@ -11,7 +11,7 @@
 | `crates/appsnap-core` | 共用的 `Snapshot` IR、`Collector` trait、指標趨勢偵測、ADR-006 拒絕清單、預設開啟的機密遮蔽、依字元預算輸出的 `.appsnap.txt` 渲染器、結構化差異引擎，以及 `~/.appsnap` 儲存與清理（GC）。 |
 | `crates/appsnap-cdp` | 純 Rust 的本機 Chrome DevTools Protocol 用戶端（HTTP `/json/list` 與 `/json/version` 探索 + RFC 6455 WebSocket + JSON-RPC 2.0），收集 AX/DOM UI、console/pageerror 日誌、資源計時與即時網路事件，以及瀏覽器儲存（`localStorage`、`sessionStorage`、cookies、IndexedDB、Cache Storage）。 |
 | `crates/appsnap-native` | 僅背景、唯讀的 Windows 收集器：頂層視窗與程序探索、`--remote-debugging-port` 偵測、COM UI Automation 樹、IP Helper TCP/UDP socket、程序樹指標（CPU、記憶體、handle、執行緒、socket）、唯讀日誌檔追蹤 + `appsnap run` stdout/stderr 分流，以及唯讀儲存與 SQLite-WAL 檢查。 |
-| `crates/appsnap-mcp` | Stdio JSON-RPC 2.0 MCP 伺服器（`appsnap_targets`、`appsnap_see`、`appsnap_capture`、`appsnap_diff`），支援 NDJSON 與 `Content-Length` 分框。 |
+| `crates/appsnap-mcp` | Stdio JSON-RPC 2.0 MCP 伺服器（`appsnap_targets`、`appsnap_see`、`appsnap_capture`、`appsnap_diff`、`appsnap_logs`），支援 NDJSON 與 `Content-Length` 分框。 |
 | `crates/appsnap` | `clap` CLI 執行檔（`appsnap`）與共用的混合目標路由（`cdp`、`native`、`cdp+native`，以及僅日誌或儲存的擷取）。 |
 
 ## 建置與測試
@@ -45,10 +45,16 @@ appsnap capture [與 see 相同的旗標] [--out <path>]
 # 比對兩份已儲存的快照（快照 ID 或 .json/.txt 檔案路徑）
 appsnap diff <old> <new> [--sections ...] [--budget <chars>] [--full] [--json]
 
-# 啟動指令，將 stdout/stderr 分流到 [logs]，並在 --watch 到期或結束時擷取快照
+# 啟動指令，將 stdout/stderr 分流到 [logs]，並在 --watch 到期或結束時擷取快照（或用 --follow 持續輸出日誌）
 appsnap run [--out <path>] [--watch <ms>] [--cdp <endpoint>] [--log <path>...]
             [--storage-dir <path>...] [--sections ...] [--budget <chars>]
-            [--full] [--save] [--json] [--quiet] -- <cmd> [args...]
+            [--full] [--save] [--json] [--quiet] [--follow] -- <cmd> [args...]
+
+# 持續輸出新日誌（--follow），或只回傳上次呼叫後新增的行（--since-last）
+appsnap logs [target] [--cdp <endpoint>] [--allow-remote-cdp] [--pid <pid>]
+             [--log <path>...] [--follow] [--since-last] [--agent <id>]
+             [--watch <ms>] [--poll-ms <ms>] [--timeout <ms>]
+             [--budget <chars>] [--full] [--json] [--no-redact] [-- <cmd> [args...]]
 
 # 取樣程序樹指標，或持續追蹤並只輸出有意義的變化
 appsnap metrics [target] [--pid <pid>] [--watch <ms>] [--follow]
@@ -69,6 +75,11 @@ appsnap mcp
 - **原生桌面 / 程序：** 視窗標題子字串、執行檔名稱、`native:pid-<N>` 或 `--pid <pid>`。
 - **自動混合（`cdp+native`）：** 若解析到的原生程序（或 `--pid`）的命令列含有 `--remote-debugging-port=<N>`，`appsnap` 會自動執行 `CdpCollector` 收集網頁 UI、日誌、網路與儲存，並同時執行 `NativeCollector`（略過 UIA）收集 PID、記憶體、作業系統 TCP/UDP socket，以及本機日誌與儲存路徑。也可以明確同時指定 `--cdp` 與 `--pid`。
 - **僅日誌 / 儲存：** 不指定執行中的目標，只傳入 `--log <path>` 和/或 `--storage-dir <path>`，即可唯讀檢查檔案與 SQLite 資料庫。
+
+### 日誌追蹤與增量游標
+
+- **`appsnap logs --follow`**（以及 **`appsnap run --follow`**）會即時輸出新的、已遮蔽敏感資料的 `[logs]` 行，來源可以是 CDP（`Runtime` / `Log`）、`--log <path>` 檔案，或 `-- <cmd>` 的 stdout/stderr，並在 `--budget` 內優先保留錯誤與警告。加上 `--json` 可輸出 NDJSON 格式的 `LogEntry`。
+- **`appsnap logs --since-last`** 只回傳此代理程式上次呼叫後新增的行；沒有新內容時回傳 `unchanged`。每個代理程式的游標存放在 `~/.appsnap/cursors/<agent>.json`（以 `--agent <id>` 或 `APPSNAP_AGENT` 指定，預設為 `default`），檔案被截斷或輪替時會重設，並輸出一行 `warn:`。
 
 ### 指標
 
@@ -165,3 +176,4 @@ handles=553 (min 553, max 553) threads=15 (min 15, max 15) sockets=2 (min 2, max
 - `appsnap_see` — 擷取並回傳依預算精簡的文字（或 JSON，或與最近一次已儲存快照的差異）。`sections` 可包含 `metrics`。
 - `appsnap_capture` — 擷取、將 `.json` + `.txt` 存入本機儲存區，並回傳檔案路徑與一行摘要。
 - `appsnap_diff` — 依 ID 或 `.json`/`.txt` 檔案路徑比對兩份已儲存的快照。
+- `appsnap_logs` — 從 CDP、原生目標或 `--log` 路徑收集日誌，可用 `since_last` 與 `agent_id` 使用各代理程式自己的游標（沒有新行時回傳 `unchanged`）。
