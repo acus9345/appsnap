@@ -646,6 +646,10 @@ fn read_bounded_line<R: BufRead>(
     }
 }
 
+/// How long to keep reading a stopped child's remaining output. Processes it
+/// started may outlive it and keep its pipes open.
+const STOP_DRAIN: Duration = Duration::from_millis(500);
+
 /// Handle to a child process spawned by `appsnap run` with stdout/stderr teed
 /// into a `ChildLogBuffer`.
 pub struct ManagedChild {
@@ -699,11 +703,12 @@ impl ManagedChild {
         }
     }
 
-    /// Terminates the child process and joins its I/O tee threads.
+    /// Terminates the child process and flushes the output it already wrote.
+    /// Doesn't wait for processes the child started, which may keep running.
     pub fn kill(&mut self) -> io::Result<()> {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        self.join_io();
+        self.drain_io(STOP_DRAIN);
         Ok(())
     }
 
@@ -716,6 +721,23 @@ impl ManagedChild {
             let _ = handle.join();
         }
     }
+
+    /// Like [`Self::join_io`], but leaves threads that are still reading after
+    /// `timeout` to end on their own when the pipes close.
+    fn drain_io(&mut self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        for slot in [&mut self.stdout_thread, &mut self.stderr_thread] {
+            let Some(handle) = slot.take() else {
+                continue;
+            };
+            while !handle.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            if handle.is_finished() {
+                let _ = handle.join();
+            }
+        }
+    }
 }
 
 impl Drop for ManagedChild {
@@ -724,7 +746,7 @@ impl Drop for ManagedChild {
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
-        self.join_io();
+        self.drain_io(STOP_DRAIN);
     }
 }
 

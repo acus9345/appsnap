@@ -1414,23 +1414,58 @@ fn child_log_buffer_read_since_tracks_cursor_and_eviction() {
     assert_eq!(r4.entries[2].message, "line 8");
 }
 
-#[test]
-fn managed_child_drop_kills_running_process() {
+/// Starts a shell whose own child keeps the output pipes open for 30 s, and
+/// waits until that grandchild is running.
+fn spawn_shell_with_grandchild() -> appsnap_native::ManagedChild {
     let buf = ChildLogBuffer::default();
     let (prog, args): (&str, Vec<String>) = if cfg!(windows) {
         (
             "cmd",
-            vec!["/C".to_string(), "ping -n 30 127.0.0.1 >nul".to_string()],
+            vec![
+                "/C".to_string(),
+                "echo ready& ping -n 30 127.0.0.1 >nul".to_string(),
+            ],
         )
     } else {
-        ("sh", vec!["-c".to_string(), "sleep 30".to_string()])
+        (
+            "sh",
+            vec!["-c".to_string(), "echo ready; sleep 30; :".to_string()],
+        )
     };
+    let child =
+        spawn_managed_child_with_sinks(prog, &args, None, None, buf.clone()).expect("spawn child");
+    let start = std::time::Instant::now();
+    while buf.read_since(0).entries.is_empty() {
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(10),
+            "shell did not start"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    child
+}
 
-    let child = spawn_managed_child_with_sinks(prog, &args, None, None, buf).expect("spawn child");
+#[test]
+fn managed_child_drop_does_not_wait_for_grandchildren() {
+    let child = spawn_shell_with_grandchild();
     let start = std::time::Instant::now();
     drop(child);
     assert!(
         start.elapsed() < std::time::Duration::from_secs(5),
         "dropping ManagedChild should kill child promptly instead of waiting 30s"
     );
+}
+
+#[test]
+fn managed_child_kill_does_not_wait_for_grandchildren() {
+    let mut child = spawn_shell_with_grandchild();
+    let start = std::time::Instant::now();
+    child.kill().expect("kill child");
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(5),
+        "ManagedChild::kill should return promptly instead of waiting 30s"
+    );
+    let logs = child.buffer().read_since(0);
+    assert_eq!(logs.entries[0].message.trim(), "ready");
 }

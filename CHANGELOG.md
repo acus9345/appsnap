@@ -12,6 +12,10 @@ and this project uses [Semantic Versioning](https://semver.org/).
 - **`appsnap run --follow`**: streams the command's log lines while it runs.
 - **`appsnap_logs`** MCP tool, with optional `since_last` and `agent_id`.
 
+### Fixed
+
+- Stopping a command started by `appsnap run` no longer hangs until processes the command started have exited too.
+
 ## [0.2.0] - 2026-12-21
 
 ### Added
