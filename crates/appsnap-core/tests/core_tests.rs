@@ -1552,3 +1552,15 @@ fn render_logs_text_with_warning_accounts_for_warn_prefix_in_budget() {
         rendered.chars().count()
     );
 }
+
+#[test]
+fn redact_url_preserves_existing_sentinels_and_blocks_spoofed_prefixes() {
+    let url = "https://user:pass@example.com/cb?token=<REDACTED:jwt>&key=<REDACTED:api_key>&spoof=<REDACTED>sk-proj-1234567890abcdefghijklmnop";
+    let once = appsnap_core::redact::redact_url(url);
+    assert_eq!(
+        once,
+        "https://<REDACTED>@example.com/cb?token=<REDACTED:jwt>&key=<REDACTED:api_key>&spoof=<REDACTED:api_key>"
+    );
+    let twice = appsnap_core::redact::redact_url(&once);
+    assert_eq!(twice, once);
+}

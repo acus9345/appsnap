@@ -6,10 +6,16 @@ and this project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-21
+
 ### Added
 
 - **`[metrics]` section**: CPU, memory, handle, thread, and open-socket counts for the target process tree, with min/max over the `--watch` window. Available in `see`, `capture`, `run`, `diff`, and the MCP `sections` argument.
 - **`appsnap metrics`**: samples metrics; `--follow` prints only meaningful changes (`memory rising`, `cpu pinned`, `cpu recovered`, `handles rising`, `threads rising`, `sockets rising`). Flags: `--watch`, `--interval`, `--duration`, `--window`, `--mem-pct`, `--cpu-pct`, `--json` (NDJSON in follow mode). Read-only (ADR-008); ADR-006 denylist applies.
+
+### Fixed
+
+- `redact_url` no longer re-redacts a URL that already contains a redaction sentinel, so values redacted upstream keep their marker.
 
 ## [0.1.0] - 2026-11-28
 

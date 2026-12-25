@@ -177,6 +177,9 @@ pub fn redact_url(url: &str) -> String {
         let sep = &caps[1];
         let key = &caps[2];
         let val = &caps[3];
+        if is_exact_redacted_sentinel(val) {
+            return caps[0].to_string();
+        }
         if is_sensitive_key(key) || classify_secret_value(val).is_some() {
             let tag = classify_secret_value(val)
                 .map(|k| format!("<REDACTED:{k}>"))
