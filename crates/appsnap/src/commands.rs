@@ -14,10 +14,10 @@ use appsnap_core::{
     LogCursorStore, LogEntry, LogLevel, LogsSection, MAX_FRAME_BYTES, MAX_LOG_ENTRIES,
     MAX_VALUE_RENDER_CHARS, MetricsAggregator, MetricsFollowConfig, MetricsSection, RenderOptions,
     SectionMask, Snapshot, SnapshotStore, StoreError, StreamCursorState, TargetDescriptor,
-    denylist, diff_snapshots, diff_text_lines, enforce_logs_cap, format_bytes, format_log_line,
-    normalize_cursor_path_key, redact_logs_section, redact_snapshot, redact_text, render_diff,
-    render_json, render_logs_text_with_warning, render_text, sanitize_agent_id,
-    select_budgeted_log_indices,
+    denylist, diff_snapshots, diff_snapshots_compact, diff_text_lines, enforce_logs_cap,
+    format_bytes, format_log_line, normalize_cursor_path_key, redact_logs_section, redact_snapshot,
+    redact_text, render_diff, render_json, render_logs_text_with_warning, render_text,
+    render_text_like, sanitize_agent_id, select_budgeted_log_indices,
 };
 use appsnap_mcp::{LogsRequest, McpBackend, McpError, serve_stdio};
 use appsnap_native::{
@@ -125,7 +125,11 @@ fn cmd_see<W: io::Write>(
         let target_key = snapshot.target.target_key();
         match store.latest_for_target(&target_key)? {
             Some((_entry, prev)) => {
-                let diff = diff_snapshots(&prev, &snapshot, request.options.sections);
+                let diff = if args.capture.json || request.options.budget_chars.is_none() {
+                    diff_snapshots(&prev, &snapshot, request.options.sections)
+                } else {
+                    diff_snapshots_compact(&prev, &snapshot, request.options.sections)
+                };
                 let changed = !diff.is_unchanged();
                 let rendered = if args.capture.json {
                     serde_json::to_string_pretty(&diff)?
@@ -243,7 +247,11 @@ fn cmd_diff<W: io::Write>(
 
     match (old_loaded, new_loaded) {
         (LoadedSnapshot::Structured(old_snap), LoadedSnapshot::Structured(new_snap)) => {
-            let diff = diff_snapshots(&old_snap, &new_snap, sections);
+            let diff = if args.json || args.full {
+                diff_snapshots(&old_snap, &new_snap, sections)
+            } else {
+                diff_snapshots_compact(&old_snap, &new_snap, sections)
+            };
             if args.json {
                 writeln!(writer, "{}", serde_json::to_string_pretty(&diff)?)?;
             } else {
@@ -251,17 +259,18 @@ fn cmd_diff<W: io::Write>(
             }
         }
         (old_item, new_item) => {
-            let render_opts = RenderOptions {
-                sections,
-                budget_chars: None,
-                ..RenderOptions::default()
+            // At least one side is text; render the other the way it was.
+            let text_of = |item: &LoadedSnapshot| match item {
+                LoadedSnapshot::Text(t) => t.clone(),
+                LoadedSnapshot::Structured(_) => String::new(),
             };
+            let (old_saved, new_saved) = (text_of(&old_item), text_of(&new_item));
             let old_text = match old_item {
-                LoadedSnapshot::Structured(s) => render_text(&s, &render_opts),
+                LoadedSnapshot::Structured(s) => render_text_like(&s, sections, &new_saved),
                 LoadedSnapshot::Text(t) => t,
             };
             let new_text = match new_item {
-                LoadedSnapshot::Structured(s) => render_text(&s, &render_opts),
+                LoadedSnapshot::Structured(s) => render_text_like(&s, sections, &old_saved),
                 LoadedSnapshot::Text(t) => t,
             };
             let diff_text = diff_text_lines(&old_text, &new_text);

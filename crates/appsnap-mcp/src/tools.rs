@@ -9,8 +9,9 @@ use std::path::{Path, PathBuf};
 use appsnap_core::{
     CaptureOptions, DEFAULT_BUDGET_CHARS, DEFAULT_TIMEOUT_MS, LogLevel, MAX_FRAME_BYTES,
     MAX_VALUE_RENDER_CHARS, RenderOptions, SectionMask, Snapshot, SnapshotStore, TargetDescriptor,
-    denylist, diff_snapshots, diff_text_lines, filter_targets, redact_snapshot, render_diff,
-    render_json, render_logs_text_with_warning, render_text, sanitize_agent_id,
+    denylist, diff_snapshots, diff_snapshots_compact, diff_text_lines, filter_targets,
+    redact_snapshot, render_diff, render_json, render_logs_text_with_warning, render_text,
+    render_text_like, sanitize_agent_id,
 };
 use serde_json::{Map, Value, json};
 
@@ -96,7 +97,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                     "full": {
                         "type": "boolean",
                         "default": false,
-                        "description": "Disable diff character budget truncation."
+                        "description": "Disable diff character budget truncation, and list repeated log lines one by one."
                     },
                     "json": {
                         "type": "boolean",
@@ -591,7 +592,11 @@ fn handle_see(
         let target_key = snapshot.target.target_key();
         match store.latest_for_target(&target_key) {
             Ok(Some((_entry, prev))) => {
-                let diff = diff_snapshots(&prev, &snapshot, parsed.request.options.sections);
+                let diff = if parsed.json || parsed.request.options.budget_chars.is_none() {
+                    diff_snapshots(&prev, &snapshot, parsed.request.options.sections)
+                } else {
+                    diff_snapshots_compact(&prev, &snapshot, parsed.request.options.sections)
+                };
                 let changed = !diff.is_unchanged();
                 let rendered = if parsed.json {
                     match serde_json::to_string_pretty(&diff) {
@@ -907,7 +912,11 @@ fn handle_diff(
 
     match (old_loaded, new_loaded) {
         (LoadedSnapshot::Structured(old_snap), LoadedSnapshot::Structured(new_snap)) => {
-            let diff = diff_snapshots(&old_snap, &new_snap, sections);
+            let diff = if json_output || full {
+                diff_snapshots(&old_snap, &new_snap, sections)
+            } else {
+                diff_snapshots_compact(&old_snap, &new_snap, sections)
+            };
             if json_output {
                 match serde_json::to_string_pretty(&diff) {
                     Ok(s) => Ok(CallToolResult::text(s)),
@@ -920,17 +929,18 @@ fn handle_diff(
             }
         }
         (old_item, new_item) => {
-            let render_opts = RenderOptions {
-                sections,
-                budget_chars: None,
-                ..RenderOptions::default()
+            // At least one side is text; render the other the way it was.
+            let text_of = |item: &LoadedSnapshot| match item {
+                LoadedSnapshot::Text(t) => t.clone(),
+                LoadedSnapshot::Structured(_) => String::new(),
             };
+            let (old_saved, new_saved) = (text_of(&old_item), text_of(&new_item));
             let old_text = match old_item {
-                LoadedSnapshot::Structured(s) => render_text(&s, &render_opts),
+                LoadedSnapshot::Structured(s) => render_text_like(&s, sections, &new_saved),
                 LoadedSnapshot::Text(t) => t,
             };
             let new_text = match new_item {
-                LoadedSnapshot::Structured(s) => render_text(&s, &render_opts),
+                LoadedSnapshot::Structured(s) => render_text_like(&s, sections, &old_saved),
                 LoadedSnapshot::Text(t) => t,
             };
             let diff_text = diff_text_lines(&old_text, &new_text);

@@ -8,11 +8,11 @@ and this project uses [Semantic Versioning](https://semver.org/).
 
 ### Added
 
-- Repeated and near-identical log lines are shown as one line with a count, a time range and an example, in `see`, `capture`, `diff`, `logs` and the MCP tools. Lines with different levels, sources, or status and error codes stay apart. `--full`, `--follow` and `--json` still have every line.
+- Repeated log lines are shown as one line with a count and a time range in `see`, `capture`, `diff`, `logs` and the MCP tools. Lines that differ only in numbers, IDs, timestamps or IP addresses are included when there are at least five different ones. Lines with different status or error codes, file names or code positions stay apart. `--full`, `--follow` and `--json` still list every line.
 
 ### Changed
 
-- Comparing snapshots reports logs per group: one `~` line with the old and new count instead of a line for each entry.
+- A `.appsnap.txt` saved by 0.3.0 or older that has repeated log lines differs from a new one in how it lists them.
 
 ## [0.3.0] - 2026-12-25
 

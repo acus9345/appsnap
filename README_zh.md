@@ -150,14 +150,21 @@ handles=553 (min 553, max 553) threads=15 (min 15, max 15) sockets=2 (min 2, max
 
 ### 重複的日誌
 
-`see`、`capture`、`diff` 與 `logs` 會把重複或近乎相同的日誌合併成一行，並附上次數、時間範圍與一個例子：
+`see`、`capture`、`diff` 與 `logs` 會把重複的日誌合併成一行，並附上次數與時間範圍：
 
 ```text
-[logs] (2 shown from 340 lines, 338 errors, 0 warn)
-ERR ×338 (12:01:01–12:06:40) [console] Failed to fetch /api/user/<id> (e.g. "Failed to fetch /api/user/1")
+[logs] (3 shown from 342 lines, 341 errors, 0 warn)
+ERR ×338 (12:01:01–12:06:40) [console] Failed to fetch /api/user/<num> (latest: "Failed to fetch /api/user/338")
+ERR ×3 (12:02:10–12:05:32) [console] Connection reset
+12:06:41 INF [stdout] Listening on port 3000
 ```
 
-只有數字、ID、時間戳記、IP 位址或檔案路徑不同的行，會視為近乎相同。等級、來源，以及狀態碼或錯誤碼不同的行（例如 `GET /x 200` 與 `GET /x 500`）不會合併。`--full` 與 `--follow` 會列出每一行，`--json` 也一律包含全部內容。
+- 完全相同的行一律合併。
+- 只有數字、ID、時間戳記或 IP 位址不同的行，至少有五種不同內容時才會合併。
+- 等級、來源、文字、檔名、程式碼位置，或狀態碼與錯誤碼不同的行（例如 `GET /x 200` 與 `GET /x 500`）絕不合併。
+
+`--full`、`--follow` 與 `--json` 會列出每一行。
+
 
 ## 安全、隱私與預設值
 

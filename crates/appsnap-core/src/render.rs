@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use crate::log_group::{format_log_group, group_with_members};
+use crate::log_group::{format_log_group, format_log_group_short, group_log_entries};
 use crate::metrics::format_duration_ms;
 use crate::model::{
     DEFAULT_BUDGET_CHARS, LogEntry, LogLevel, LogsSection, MAX_VALUE_RENDER_CHARS, MetricsSection,
@@ -83,6 +83,23 @@ pub fn render_text(snapshot: &Snapshot, opts: &RenderOptions) -> String {
 
     // Final safety clamp if a very tight budget could not fit minimum headers.
     clamp_to_budget(rendered, Some(budget))
+}
+
+/// Renders a snapshot in full to compare it with `text`, a saved `.appsnap.txt`.
+/// Repeated log lines are collapsed if they are in `text`.
+#[must_use]
+pub fn render_text_like(snapshot: &Snapshot, sections: SectionMask, text: &str) -> String {
+    let collapsed = text
+        .lines()
+        .any(|line| line.starts_with("[logs] (") && line.contains(" from "));
+    render_text(
+        snapshot,
+        &RenderOptions {
+            sections,
+            budget_chars: collapsed.then_some(usize::MAX),
+            ..RenderOptions::default()
+        },
+    )
 }
 
 /// Renders a standalone `[logs]` section with error/warning priority budget
@@ -289,6 +306,8 @@ struct SectionItem {
     chars: usize,
     /// How many collected entries this line stands for.
     lines: usize,
+    /// Used instead of `line` when only this fits the budget.
+    short: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -494,7 +513,14 @@ impl SectionBlock {
         let mut chosen = Vec::new();
         let mut used = 0usize;
         for idx in ranked {
-            let cost = 1 + self.items[idx].chars;
+            let mut cost = 1 + self.items[idx].chars;
+            if used + cost > body_budget {
+                if let Some(short) = self.items[idx].short.take() {
+                    cost = 1 + short.chars().count();
+                    self.items[idx].chars = cost - 1;
+                    self.items[idx].line = short;
+                }
+            }
             if used + cost <= body_budget {
                 chosen.push(idx);
                 used += cost;
@@ -544,27 +570,28 @@ fn build_logs_block(logs: &LogsSection, max_val: usize, collapse: bool) -> Secti
         .iter()
         .filter(|e| e.level == LogLevel::Warn)
         .count();
-    // Level, entries covered, index of the newest one, text.
-    let rows: Vec<(LogLevel, usize, usize, String)> = if collapse {
-        group_with_members(&logs.entries)
+    // Level, entries covered, index of the newest one, text, shorter text.
+    let rows: Vec<(LogLevel, usize, usize, String, Option<String>)> = if collapse {
+        group_log_entries(&logs.entries)
             .iter()
-            .map(|(g, members)| {
-                let newest = members.last().copied().unwrap_or_default();
-                (g.level, g.count, newest, format_log_group(g, max_val))
+            .map(|g| {
+                let line = format_log_group(g, &logs.entries, max_val);
+                let short = format_log_group_short(g, &logs.entries, max_val);
+                (logs.entries[g.newest].level, g.count, g.newest, line, short)
             })
             .collect()
     } else {
         logs.entries
             .iter()
             .enumerate()
-            .map(|(i, e)| (e.level, 1, i, format_log_entry(e, max_val)))
+            .map(|(i, e)| (e.level, 1, i, format_log_entry(e, max_val), None))
             .collect()
     };
     let len = rows.len();
     let items: Vec<SectionItem> = rows
         .into_iter()
         .enumerate()
-        .map(|(i, (level, lines, newest, line))| {
+        .map(|(i, (level, lines, newest, line, short))| {
             let priority = match level {
                 LogLevel::Error => 0,
                 LogLevel::Warn => 1,
@@ -580,6 +607,7 @@ fn build_logs_block(logs: &LogsSection, max_val: usize, collapse: bool) -> Secti
                 line,
                 chars,
                 lines,
+                short,
             }
         })
         .collect();
@@ -625,6 +653,7 @@ fn build_section_blocks(snapshot: &Snapshot, opts: &RenderOptions) -> Vec<Sectio
                     line,
                     chars,
                     lines: 1,
+                    short: None,
                 }
             })
             .collect();
@@ -669,6 +698,7 @@ fn build_section_blocks(snapshot: &Snapshot, opts: &RenderOptions) -> Vec<Sectio
                 line,
                 chars,
                 lines: 1,
+                short: None,
             });
         }
         let offset = snapshot.network.requests.len();
@@ -683,6 +713,7 @@ fn build_section_blocks(snapshot: &Snapshot, opts: &RenderOptions) -> Vec<Sectio
                 line,
                 chars,
                 lines: 1,
+                short: None,
             });
         }
         blocks.push(SectionBlock::new(
@@ -731,6 +762,7 @@ fn build_section_blocks(snapshot: &Snapshot, opts: &RenderOptions) -> Vec<Sectio
                     line,
                     chars,
                     lines: 1,
+                    short: None,
                 }
             })
             .collect();
@@ -999,6 +1031,7 @@ fn build_metrics_items(metrics: &MetricsSection, max_val: usize) -> Vec<SectionI
             line,
             chars,
             lines: 1,
+            short: None,
         });
     }
 
@@ -1084,6 +1117,7 @@ fn build_metrics_items(metrics: &MetricsSection, max_val: usize) -> Vec<SectionI
                 line,
                 chars,
                 lines: 1,
+                short: None,
             });
         }
     }

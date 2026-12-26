@@ -212,7 +212,7 @@ pub struct DiffArgs {
     #[arg(long = "budget", value_name = "CHARS", value_parser = parse_nonzero_usize)]
     pub budget: Option<usize>,
 
-    /// Disable diff character budget truncation.
+    /// Disable diff character budget truncation, and list repeated log lines one by one.
     #[arg(long = "full")]
     pub full: bool,
 

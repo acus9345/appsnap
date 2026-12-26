@@ -1743,18 +1743,18 @@ fn cli_500_line_log_fixture_collapses_in_see_and_diff() {
     );
     assert!(
         stdout.contains(
-            "ERR ×500 (12:01:01–12:09:20) [loop500.log] ERROR Failed to fetch /api/user/<id>"
+            "ERR ×500 (12:01:01–12:09:20) [loop500.log] ERROR Failed to fetch /api/user/<num>"
         ),
         "missing grouped entry:\n{stdout}"
     );
     assert!(
-        stdout.contains("e.g. \"ERROR Failed to fetch /api/user/1 key=<REDACTED:api_key>\""),
+        stdout.contains("latest: \"ERROR Failed to fetch /api/user/500 key=<REDACTED:api_key>\""),
         "missing example line:\n{stdout}"
     );
     assert!(!stdout.contains(FAKE_API_KEY), "secret leaked:\n{stdout}");
     assert!(!stdout.contains("omitted; use --full"));
 
-    // 2. `see --diff` collapses growing repeat counts into one `~` line.
+    // 2. `see --diff` reports 50 new near-identical lines as one `+` line.
     let diff_log = tmp.path().join("grow.log");
     let mut initial = String::new();
     for i in 1..=200usize {
@@ -1794,11 +1794,11 @@ fn cli_500_line_log_fixture_collapses_in_see_and_diff() {
     assert!(delta.status.success());
     let delta_out = String::from_utf8_lossy(&delta.stdout);
     assert!(
-        delta_out.contains("~ ERR ×200 -> ×250"),
+        delta_out.contains("+ ERR ×50 (12:04:21–12:05:10)"),
         "expected compact count delta:\n{delta_out}"
     );
     assert!(
-        delta_out.contains("Failed to fetch /api/user/<id>"),
+        delta_out.contains("Failed to fetch /api/user/<num>"),
         "expected pattern in diff:\n{delta_out}"
     );
 }

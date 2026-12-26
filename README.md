@@ -150,14 +150,21 @@ When rendered output exceeds `--budget` (default `12000` chars), space is alloca
 
 ### Repeated log lines
 
-`see`, `capture`, `diff` and `logs` show repeated and near-identical log lines as one line with a count, a time range and an example:
+`see`, `capture`, `diff` and `logs` show repeated log lines as one line with a count and a time range:
 
 ```text
-[logs] (2 shown from 340 lines, 338 errors, 0 warn)
-ERR ×338 (12:01:01–12:06:40) [console] Failed to fetch /api/user/<id> (e.g. "Failed to fetch /api/user/1")
+[logs] (3 shown from 342 lines, 341 errors, 0 warn)
+ERR ×338 (12:01:01–12:06:40) [console] Failed to fetch /api/user/<num> (latest: "Failed to fetch /api/user/338")
+ERR ×3 (12:02:10–12:05:32) [console] Connection reset
+12:06:41 INF [stdout] Listening on port 3000
 ```
 
-Lines count as near-identical when they differ only in numbers, IDs, timestamps, IP addresses or file paths. Different levels, sources, and status or error codes (`GET /x 200` and `GET /x 500`) stay apart. `--full` and `--follow` list every line, and `--json` always has all of them.
+- Identical lines always share one line.
+- Lines that differ only in numbers, IDs, timestamps or IP addresses share one when there are at least five different ones.
+- Lines with different levels, sources, words, file names, code positions, or status and error codes (`GET /x 200` and `GET /x 500`) never do.
+
+`--full`, `--follow` and `--json` list every line.
+
 
 ## Safety, Privacy & Defaults
 

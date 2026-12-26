@@ -4,16 +4,16 @@ use std::sync::Arc;
 
 use appsnap_core::{
     CaptureOptions, Collector, CollectorError, DEFAULT_BUDGET_CHARS, DiffKind, FileCursorState,
-    FixedClock, GcPolicy, LogBatch, LogCursorStore, LogEntry, LogGrouper, LogLevel, LogsSection,
+    FixedClock, GcPolicy, LogBatch, LogCursorStore, LogEntry, LogLevel, LogsSection,
     MAX_FRAME_BYTES, MAX_LOG_ENTRIES, MAX_UI_NODES, MAX_VALUE_RENDER_CHARS, NetRequest,
     RenderOptions, SCHEMA_VERSION, SectionMask, Snapshot, SnapshotStore, SocketEntry, StorageItem,
     StorageKind, StoreError, StreamCursorState, TargetDescriptor, TargetKind, TargetMeta, UiNode,
     check_path, check_process, check_target_descriptor, check_target_meta, diff_snapshots,
-    diff_text_lines, filter_targets, format_log_group, format_log_line, group_log_entries,
-    is_denied_path, is_denied_process_name, is_denied_text, is_sensitive_header, is_sensitive_key,
+    diff_snapshots_compact, diff_text_lines, filter_targets, format_log_line, is_denied_path,
+    is_denied_process_name, is_denied_text, is_sensitive_header, is_sensitive_key,
     normalize_log_message, redact_key_value, redact_snapshot, redact_text, redact_url, render_diff,
-    render_json, render_logs_text, render_logs_text_with_warning, render_text, run_collectors,
-    sanitize_agent_id, select_budgeted_log_indices, slugify,
+    render_json, render_logs_text, render_logs_text_with_warning, render_text, render_text_like,
+    run_collectors, sanitize_agent_id, select_budgeted_log_indices, slugify,
 };
 use chrono::{DateTime, Duration, Utc};
 use tempfile::TempDir;
@@ -1566,253 +1566,18 @@ fn redact_url_preserves_existing_sentinels_and_blocks_spoofed_prefixes() {
     assert_eq!(twice, once);
 }
 
-#[test]
-fn log_grouper_normalizes_numbers_ids_timestamps_and_paths() {
-    assert_eq!(
-        normalize_log_message("Failed to fetch /api/user/123"),
-        "Failed to fetch /api/user/<id>"
-    );
-    assert_eq!(
-        normalize_log_message("Failed to fetch /api/user/usr_9f8e7d"),
-        "Failed to fetch /api/user/<id>"
-    );
-    assert_eq!(
-        normalize_log_message("Failed to fetch /api/user/550e8400-e29b-41d4-a716-446655440000"),
-        "Failed to fetch /api/user/<id>"
-    );
-    assert_eq!(
-        normalize_log_message("2026-12-01T12:01:03.456Z Retry 2/3 scheduled in 1500ms"),
-        "<ts> Retry <num>/<num> scheduled in <num>ms"
-    );
-    assert_eq!(
-        normalize_log_message(r"Cannot open C:\Users\alice\temp\run_1\cfg.json"),
-        "Cannot open <path>"
-    );
-    assert_eq!(
-        normalize_log_message("Cannot open /var/log/worker-9/err.log"),
-        "Cannot open <path>"
-    );
-    assert_eq!(
-        normalize_log_message("Failed to load ./dist/chunk-a1b2c3.js"),
-        "Failed to load <path>"
-    );
-    // Distinct routes and static prose must stay separate.
-    assert_ne!(
-        normalize_log_message("Failed to fetch /api/orders/99"),
-        normalize_log_message("Failed to fetch /api/users/99")
-    );
-    assert_eq!(
-        normalize_log_message("TypeError: Cannot read properties of undefined"),
-        "TypeError: Cannot read properties of undefined"
-    );
-    // Redacted sentinels must stay intact.
-    assert_eq!(
-        normalize_log_message("Auth failed with token=<REDACTED:jwt> for /api/user/42"),
-        "Auth failed with token=<REDACTED:jwt> for /api/user/<id>"
-    );
-    // Regression: dotted route prefixes followed by `/` must still normalize inner IDs and UUIDs.
-    assert_eq!(
-        normalize_log_message("GET /api/123/v1.beta/users"),
-        "GET /api/<id>/v1.beta/users"
-    );
-    assert_eq!(
-        normalize_log_message("GET /api/456/v1.beta/users"),
-        "GET /api/<id>/v1.beta/users"
-    );
-    assert_eq!(
-        normalize_log_message(
-            "GET /users/550e8400-e29b-41d4-a716-446655440000/profile.v1/settings"
-        ),
-        "GET /users/<id>/profile.v1/settings"
-    );
-}
-
-#[test]
-fn log_grouper_incremental_follow_and_redaction() {
-    let mut grouper = LogGrouper::new();
-    let u1 = grouper.push(LogEntry {
-        timestamp: Some("12:01:03".into()),
-        level: LogLevel::Error,
-        source: "console".into(),
-        message: "Failed to fetch /api/user/101 key=sk-proj-secret1111111111abcdef".into(),
-        location: None,
-    });
-    assert!(u1.is_new);
-    assert_eq!(u1.index, 0);
-    assert_eq!(u1.count, 1);
-
-    let u2 = grouper.push(LogEntry {
-        timestamp: Some("12:04:10".into()),
-        level: LogLevel::Error,
-        source: "console".into(),
-        message: "Failed to fetch /api/user/202 key=sk-proj-secret2222222222abcdef".into(),
-        location: None,
-    });
-    assert!(!u2.is_new);
-    assert_eq!(u2.index, 0);
-    assert_eq!(u2.count, 2);
-
-    // Different level stays in a separate group.
-    let u3 = grouper.push(LogEntry {
-        timestamp: Some("12:04:11".into()),
-        level: LogLevel::Warn,
-        source: "console".into(),
-        message: "Failed to fetch /api/user/202".into(),
-        location: None,
-    });
-    assert!(u3.is_new);
-    assert_eq!(u3.index, 1);
-    assert_eq!(grouper.len(), 2);
-    assert_eq!(grouper.total_entries(), 3);
-
-    let line = grouper.format_group(0, 256).expect("group 0");
-    assert!(line.starts_with("ERR ×2 (12:01:03–12:04:10) [console] "));
-    assert!(line.contains("Failed to fetch /api/user/<id> key=<REDACTED:api_key>"));
-    assert!(line.contains("e.g. \"Failed to fetch /api/user/101 key=<REDACTED:api_key>\""));
-    assert!(!line.contains("sk-proj-"));
-}
-
-#[test]
-fn fixture_500_near_identical_error_lines_renders_as_single_grouped_entry_within_budget() {
-    let mut snap = Snapshot::new(
-        TargetMeta {
-            label: "Looping Service".into(),
-            kind: TargetKind::Native,
-            ..TargetMeta::default()
-        },
-        "2026-12-01T12:10:00Z",
-    );
-
-    for i in 1..=500usize {
-        let mins = 1 + (i / 60);
-        let secs = i % 60;
-        snap.logs.entries.push(LogEntry {
-            timestamp: Some(format!("12:{mins:02}:{secs:02}")),
-            level: LogLevel::Error,
-            source: "console".into(),
-            message: format!(
-                "Failed to fetch /api/user/{i} attempt={} token=sk-proj-loopsecret{:016}",
-                i % 5 + 1,
-                i
-            ),
-            location: None,
-        });
-    }
-
-    redact_snapshot(&mut snap);
-    let rendered = render_text(&snap, &RenderOptions::default());
-
-    assert!(
-        rendered.chars().count() < DEFAULT_BUDGET_CHARS / 10,
-        "expected well inside default budget, got {} chars:\n{rendered}",
-        rendered.chars().count()
-    );
-    assert!(
-        rendered.contains("[logs] (1 shown from 500 lines, 500 errors, 0 warn)"),
-        "unexpected logs header:\n{rendered}"
-    );
-    assert!(
-        rendered.contains("ERR ×500 (12:01:01–12:09:20) [console] Failed to fetch /api/user/<id>"),
-        "missing grouped line:\n{rendered}"
-    );
-    assert!(
-        rendered
-            .contains("e.g. \"Failed to fetch /api/user/1 attempt=2 token=<REDACTED:api_key>\""),
-        "missing original example:\n{rendered}"
-    );
-    assert!(!rendered.contains("omitted; use --full"));
-    assert!(!rendered.contains("sk-proj-loopsecret"));
-}
-
-#[test]
-fn diff_snapshots_collapses_repeated_logs_and_reports_count_deltas() {
-    let make_entry = |i: usize| LogEntry {
-        timestamp: Some(format!("12:{:02}:{:02}", 1 + i / 60, i % 60)),
-        level: LogLevel::Error,
-        source: "console".into(),
-        message: format!("Failed to fetch /api/user/{i}"),
-        location: None,
-    };
-
-    let mut old = Snapshot::new(TargetMeta::default(), "2026-12-01T12:02:00Z");
-    old.logs.entries = (1..=5).map(make_entry).collect();
-
-    let mut new = Snapshot::new(TargetMeta::default(), "2026-12-01T12:07:00Z");
-    new.logs.entries = (1..=340).map(make_entry).collect();
-
-    let diff = diff_snapshots(&old, &new, SectionMask::all());
-    assert_eq!(
-        diff.logs.len(),
-        1,
-        "expected 1 grouped diff line: {:?}",
-        diff.logs
-    );
-    assert_eq!(diff.logs[0].kind, DiffKind::Changed);
-    assert!(diff.logs[0].text.contains("ERR ×5 -> ×340"));
-    assert!(diff.logs[0].text.contains("Failed to fetch /api/user/<id>"));
-
-    // 500 brand-new near-identical lines diff as a single `+` entry.
-    let empty = Snapshot::new(TargetMeta::default(), "2026-12-01T12:00:00Z");
-    let mut burst = Snapshot::new(TargetMeta::default(), "2026-12-01T12:10:00Z");
-    burst.logs.entries = (1..=500).map(make_entry).collect();
-    let burst_diff = diff_snapshots(&empty, &burst, SectionMask::all());
-    assert_eq!(burst_diff.logs.len(), 1);
-    assert_eq!(burst_diff.logs[0].kind, DiffKind::Added);
-    assert!(burst_diff.logs[0].text.contains("ERR ×500"));
-
-    // Single uncollapsed lines differing in a number still report Changed rather than hiding.
-    let mut single_a = Snapshot::new(TargetMeta::default(), "2026-12-01T12:00:00Z");
-    single_a.logs.entries.push(LogEntry {
-        timestamp: Some("12:00:00".into()),
-        level: LogLevel::Info,
-        source: "stdout".into(),
-        message: "Listening on port 3000".into(),
-        location: None,
-    });
-    let mut single_b = single_a.clone();
-    single_b.logs.entries[0].message = "Listening on port 4000".into();
-    let single_diff = diff_snapshots(&single_a, &single_b, SectionMask::all());
-    assert_eq!(single_diff.logs.len(), 1);
-    assert_eq!(single_diff.logs[0].kind, DiffKind::Changed);
-    assert!(single_diff.logs[0].text.contains("3000"));
-    assert!(single_diff.logs[0].text.contains("4000"));
-
-    // Exact identical groups (count > 1) with identical timestamps report unchanged.
-    assert!(diff_snapshots(&burst, &burst, SectionMask::all()).is_unchanged());
-
-    // Sliding window with identical count (> 1) and shifted timestamps formats count once.
-    let mut win_a = Snapshot::new(TargetMeta::default(), "2026-12-01T12:02:00Z");
-    win_a.logs.entries = (1..=5).map(make_entry).collect();
-    let mut win_b = Snapshot::new(TargetMeta::default(), "2026-12-01T12:05:00Z");
-    win_b.logs.entries = (10..=14).map(make_entry).collect();
-    let win_diff = diff_snapshots(&win_a, &win_b, SectionMask::all());
-    assert_eq!(win_diff.logs.len(), 1);
-    assert_eq!(win_diff.logs[0].kind, DiffKind::Changed);
-    assert!(
-        win_diff.logs[0]
-            .text
-            .contains("ERR ×5 (12:01:01–12:01:05 -> 12:01:10–12:01:14)")
-    );
-    assert!(!win_diff.logs[0].text.contains("×5 -> ×5"));
-
-    // group_log_entries preserves exact text for count == 1.
-    let singles = group_log_entries(&single_a.logs.entries);
-    assert_eq!(singles.len(), 1);
-    assert!(!singles[0].is_collapsed());
-    assert_eq!(
-        format_log_group(&singles[0], 256),
-        "12:00:00 INF [stdout] Listening on port 3000"
-    );
-}
-
-fn log(message: &str, timestamp: Option<&str>) -> LogEntry {
+fn log_at(level: LogLevel, message: &str, timestamp: Option<&str>) -> LogEntry {
     LogEntry {
         timestamp: timestamp.map(Into::into),
-        level: LogLevel::Info,
-        source: "server".into(),
+        level,
+        source: "app".into(),
         message: message.into(),
         location: None,
     }
+}
+
+fn info(message: &str) -> LogEntry {
+    log_at(LogLevel::Info, message, None)
 }
 
 fn log_snapshot(entries: Vec<LogEntry>) -> Snapshot {
@@ -1828,62 +1593,218 @@ fn logs_only() -> SectionMask {
     }
 }
 
+fn logs_text(entries: Vec<LogEntry>, budget: Option<usize>) -> String {
+    render_logs_text(&log_snapshot(entries).logs, true, budget, 256)
+}
+
 #[test]
-fn log_groups_keep_different_status_codes_apart() {
+fn normalize_log_message_replaces_only_what_varies() {
     for (message, normalized) in [
-        ("GET /api/users 200", "GET /api/users 200"),
         (
-            "GET /api/users 500 in 12ms",
-            "GET /api/users 500 in <num>ms",
+            "Failed to fetch /api/user/123",
+            "Failed to fetch /api/user/<num>",
         ),
         (
-            "10.0.0.1 \"GET /a/b HTTP/1.1\" 404 1532",
-            "<ip> \"GET /a/b HTTP/1.1\" 404 <num>",
+            "Failed to fetch /api/user/550e8400-e29b-41d4-a716-446655440000",
+            "Failed to fetch /api/user/<id>",
         ),
         (
-            "request failed: status=503 try 7",
-            "request failed: status=503 try <num>",
+            "2026-12-01T12:01:03.456Z Retry 2/3 scheduled in 1500ms",
+            "<ts> Retry <num>/<num> scheduled in <num>ms",
         ),
         (
-            "Server returned 401 after 30 s",
-            "Server returned 401 after <num> s",
+            "Cannot open /tmp/run_17/cfg.json",
+            "Cannot open /tmp/run_<num>/cfg.json",
         ),
         (
-            "worker 7 exited with exit code 1",
-            "worker <num> exited with exit code 1",
+            "user usr_9f8e7d from 10.0.0.7:5123",
+            "user usr_<id> from <ip>:<num>",
         ),
-        // These numbers don't say what happened.
-        ("Delete item 42", "Delete item <num>"),
-        ("verification code 834201", "verification code <num>"),
-        ("GET /api/users/500", "GET /api/users/<id>"),
+        // Names, not numbers.
+        (
+            "migration 001_create_users failed",
+            "migration <num>_create_users failed",
+        ),
+        (
+            "published order-created-v2 as utf-8",
+            "published order-created-v2 as utf-8",
+        ),
+        (
+            "Auth failed with token=<REDACTED:jwt> for /api/user/42",
+            "Auth failed with token=<REDACTED:jwt> for /api/user/<num>",
+        ),
+        ("連線逾時 重試 7", "連線逾時 重試 <num>"),
+        ("", ""),
     ] {
         assert_eq!(normalize_log_message(message), normalized, "{message}");
     }
+}
 
-    let snap = log_snapshot(vec![
-        log("GET /api/users 200", None),
-        log("GET /api/users 500", None),
-        log("GET /api/users 200", None),
-    ]);
+#[test]
+fn normalize_log_message_keeps_status_and_error_codes() {
+    for message in [
+        "GET /api/users 200",
+        "GET /api/users -> 502",
+        "\"GET /a/b HTTP/1.1\" 404",
+        "| 500 | GET \"/api/users\"",
+        "{\"res\":{\"statusCode\":500}}",
+        "status_code=503",
+        "http_status=500",
+        "exitCode=1",
+        "exit_code=137",
+        "errorCode: 11",
+        "the server responded with a status of 404 ()",
+        "error code 0x80070005",
+        "npm error code E404",
+        "ORA-00942: table or view does not exist",
+        "error TS2304: Cannot find name",
+        "(SQLSTATE 23505)",
+        "killed by signal 9",
+        "Error 404 on fetch",
+        "upstream response 502",
+        "failed: 401",
+        "exited with code 3221225477",
+        "errno: -4058",
+        "状态码 500",
+        "错误代码 1045",
+        "Server returned 401",
+        "ReferenceError at cart.js:10:5",
+        "main.go:42: connection lost",
+    ] {
+        assert_eq!(normalize_log_message(message), message);
+    }
+    let long = format!("GET /callback?{} 500", "state=abc&".repeat(60));
+    assert!(normalize_log_message(&long).ends_with(" 500"));
+    assert_eq!(
+        normalize_log_message("Delete item 420"),
+        "Delete item <num>"
+    );
+    assert_eq!(
+        normalize_log_message("order ORD-99123 sent"),
+        "order ORD-<num> sent"
+    );
+}
+
+#[test]
+fn many_near_identical_lines_become_one_within_budget() {
+    let mut snap = log_snapshot(
+        (1..=500usize)
+            .map(|i| LogEntry {
+                location: Some(format!("https://app.test/api/{i}")),
+                ..log_at(
+                    LogLevel::Error,
+                    &format!(
+                        "Failed to fetch /api/user/{i} attempt={} token=sk-proj-loopsecret{i:016}",
+                        i % 5 + 1
+                    ),
+                    Some(&format!("12:{:02}:{:02}", 1 + i / 60, i % 60)),
+                )
+            })
+            .collect(),
+    );
+    redact_snapshot(&mut snap);
     let text = render_text(&snap, &RenderOptions::default());
+    assert!(text.chars().count() < DEFAULT_BUDGET_CHARS / 10, "{text}");
     assert!(
-        text.contains("INF ×2 [server] GET /api/users 200"),
+        text.contains("[logs] (1 shown from 500 lines, 500 errors, 0 warn)"),
         "{text}"
     );
-    assert!(text.contains("INF [server] GET /api/users 500"), "{text}");
+    assert!(
+        text.contains(
+            "ERR ×500 (12:01:01–12:09:20) [app] Failed to fetch /api/user/<num> attempt=<num> token=<REDACTED:api_key> (latest: \"Failed to fetch /api/user/500 attempt=1 token=<REDACTED:api_key>\") (https://app.test/api/500)"
+        ),
+        "{text}"
+    );
+    assert!(
+        !text.contains("omitted") && !text.contains("sk-proj-"),
+        "{text}"
+    );
+}
+
+#[test]
+fn identical_lines_collapse_and_a_few_different_ones_do_not() {
+    let text = logs_text(
+        [
+            "ready",
+            "Found 0 errors.",
+            "ready",
+            "Found 3 errors.",
+            "ready",
+        ]
+        .map(info)
+        .to_vec(),
+        Some(10_000),
+    );
+    assert_eq!(
+        text,
+        "[logs] (3 shown from 5 lines, 0 errors, 0 warn)\nINF ×3 [app] ready\nINF [app] Found 0 errors.\nINF [app] Found 3 errors."
+    );
+
+    // Four variants stay apart, five don't; the latest one is shown.
+    let jobs = |n: usize| (1..=n).map(|i| info(&format!("job {i} done"))).collect();
+    assert_eq!(logs_text(jobs(4), Some(10_000)).lines().count(), 5);
+    assert_eq!(
+        logs_text(jobs(5), Some(10_000)).lines().nth(1),
+        Some("INF ×5 [app] job <num> done (latest: \"job 5 done\")")
+    );
+}
+
+#[test]
+fn different_failures_stay_apart_however_many_lines_there_are() {
+    let mut entries = Vec::new();
+    for i in 0..30 {
+        let status = if i % 10 == 9 { 500 } else { 200 };
+        entries.push(info(&format!(
+            "{{\"req\":{{\"id\":{i}}},\"res\":{{\"statusCode\":{status}}},\"ms\":{i}}}"
+        )));
+    }
+    for (name, line) in [
+        ("cart", 10),
+        ("user", 88),
+        ("cart", 31),
+        ("nav", 5),
+        ("menu", 7),
+    ] {
+        entries.push(LogEntry {
+            location: Some(format!("https://app.test/src/{name}.js:{line}:5")),
+            ..log_at(LogLevel::Error, "TypeError: x is undefined", None)
+        });
+        entries.push(log_at(
+            LogLevel::Error,
+            &format!("Can't resolve './components/{name}{}'", "x".repeat(line)),
+            None,
+        ));
+    }
+    let text = logs_text(entries, Some(100_000));
+    // Three 500s are few enough to be listed.
+    assert!(text.contains("INF ×27 [app]"), "{text}");
+    assert_eq!(text.matches("\"statusCode\":500").count(), 3, "{text}");
+    assert_eq!(text.matches("ERR [app] TypeError").count(), 5, "{text}");
+    assert_eq!(text.matches("ERR [app] Can't resolve").count(), 5, "{text}");
+}
+
+#[test]
+fn log_group_time_range_covers_lines_out_of_order() {
+    let at = |ts| log_at(LogLevel::Warn, "slow", Some(ts));
+    let text = logs_text(
+        vec![
+            at("12:10:00"),
+            at("12:20:00"),
+            at("12:01:00"),
+            at("12:02:00"),
+        ],
+        Some(10_000),
+    );
+    assert!(
+        text.contains("WRN ×4 (12:01:00–12:20:00) [app] slow"),
+        "{text}"
+    );
 }
 
 #[test]
 fn full_output_and_follow_selection_keep_every_log_line() {
-    let snap = log_snapshot((1..=20).map(|i| log(&format!("tick {i}"), None)).collect());
-    let full = render_text(
-        &snap,
-        &RenderOptions {
-            sections: logs_only(),
-            budget_chars: None,
-            ..RenderOptions::default()
-        },
-    );
+    let entries: Vec<_> = (1..=20).map(|i| info(&format!("tick {i}"))).collect();
+    let full = logs_text(entries.clone(), None);
     assert!(
         full.contains("[logs] (20 shown, 0 errors, 0 warn)"),
         "{full}"
@@ -1894,36 +1815,29 @@ fn full_output_and_follow_selection_keep_every_log_line() {
     );
 
     // Indices point into `entries`, so they must not refer to groups.
-    let (selected, omitted) = select_budgeted_log_indices(&snap.logs, Some(10_000), 256);
+    let logs = log_snapshot(entries).logs;
+    let (selected, omitted) = select_budgeted_log_indices(&logs, Some(10_000), 256);
     assert_eq!(selected, (0..20).collect::<Vec<_>>());
     assert_eq!(omitted, 0);
-
-    let collapsed = render_logs_text(&snap.logs, true, Some(10_000), 256);
-    assert!(
-        collapsed.starts_with("[logs] (1 shown from 20 lines, "),
-        "{collapsed}"
-    );
 }
 
 #[test]
 fn budgeted_groups_count_omitted_lines_and_prefer_the_newest_group() {
     // "heartbeat" starts first but is also the newest line.
-    let mut entries = vec![log("heartbeat 1", None)];
+    let mut entries = vec![info("heartbeat")];
     for name in ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot"] {
-        for i in 0..10 {
-            entries.push(log(
-                &format!("{name} finished step {i} of the nightly job"),
-                None,
-            ));
+        for _ in 0..10 {
+            entries.push(info(&format!(
+                "{name} finished a step of the nightly backup job"
+            )));
         }
     }
-    entries.push(log("heartbeat 2", None));
-    let snap = log_snapshot(entries);
-    let text = render_logs_text(&snap.logs, true, Some(420), 256);
-    assert!(text.chars().count() <= 420, "{text}");
-    assert!(text.contains("×2 [server] heartbeat <num>"), "{text}");
+    entries.push(info("heartbeat"));
+    let text = logs_text(entries, Some(360));
+    assert!(text.chars().count() <= 360, "{text}");
+    assert!(text.contains("INF ×2 [app] heartbeat"), "{text}");
     let shown = text.lines().filter(|l| l.starts_with("INF ")).count();
-    assert!(shown < 7, "{text}");
+    assert!((2..7).contains(&shown), "{text}");
     let omitted = 62 - 2 - (shown - 1) * 10;
     assert!(
         text.contains(&format!("({shown} shown / 7 groups from 62 lines")),
@@ -1933,33 +1847,85 @@ fn budgeted_groups_count_omitted_lines_and_prefer_the_newest_group() {
 }
 
 #[test]
-fn log_diff_reports_new_content_in_a_group_of_the_same_size() {
-    let diff = |a: &[&str], b: &[&str]| {
-        let snap = |m: &[&str], ts| log_snapshot(m.iter().map(|m| log(m, ts)).collect());
-        diff_snapshots(
-            &snap(a, Some("12:00:00")),
-            &snap(b, Some("12:00:05")),
-            logs_only(),
+fn a_long_repeated_error_still_fits_where_one_line_did() {
+    let error = |i| {
+        log_at(
+            LogLevel::Error,
+            &format!(
+                "payment gateway timed out {} try {i}",
+                "while charging the card ".repeat(7)
+            ),
+            None,
         )
-        .logs
     };
-    // The same lines captured again, later.
-    assert!(diff(&["job 1 done", "job 2 done"], &["job 1 done", "job 2 done"]).is_empty());
-
-    let changed = diff(&["job 1 done", "job 2 done"], &["job 1 done", "job 3 done"]);
-    assert_eq!(changed.len(), 1);
-    assert_eq!(changed[0].kind, DiffKind::Changed);
+    let mut entries = vec![info("server started")];
+    entries.extend((1..=6).map(error));
+    entries.extend([info("heartbeat ok"), info("cache warmed")]);
+    let text = logs_text(entries, Some(500));
     assert!(
-        changed[0].text.contains("e.g. \"job 3 done\""),
-        "{changed:?}"
+        text.contains("ERR ×6 [app] similar lines, latest: \"payment"),
+        "{text}"
     );
+    assert!(text.contains("try 6\""), "{text}");
+}
 
-    let grown = diff(&["job 1 done"], &["job 1 done", "job 2 done"]);
-    assert_eq!(grown.len(), 1);
-    assert!(grown[0].text.contains("×1 -> ×2"), "{grown:?}");
-    assert!(grown[0].text.contains("e.g. \"job 2 done\""), "{grown:?}");
+#[test]
+fn a_warning_group_beats_info_lines_under_a_tight_budget() {
+    let mut entries: Vec<_> = (1..=9)
+        .map(|i| {
+            log_at(
+                LogLevel::Warn,
+                &format!("connection to the database timed out, retry {i}"),
+                Some(&format!("2026-12-26 12:00:0{i}")),
+            )
+        })
+        .collect();
+    entries.extend([info("listening on port a"), info("listening on port b")]);
+    let text = logs_text(entries, Some(240));
+    assert!(
+        text.contains(
+            "×9 latest: 2026-12-26 12:00:09 WRN [app] connection to the database timed out, retry 9"
+        ),
+        "{text}"
+    );
+}
 
-    let gone = diff(&["job 1 done", "job 2 done"], &["other"]);
-    assert_eq!(gone[0].kind, DiffKind::Removed);
-    assert_eq!(gone[1].kind, DiffKind::Added);
+#[test]
+fn compact_log_diff_collapses_added_and_removed_lines_separately() {
+    let jobs = |range: std::ops::RangeInclusive<usize>| {
+        log_snapshot(range.map(|i| info(&format!("job {i} done"))).collect())
+    };
+    let lines = |diff: appsnap_core::SnapshotDiff| -> Vec<(DiffKind, String)> {
+        diff.logs.into_iter().map(|l| (l.kind, l.text)).collect()
+    };
+
+    let (old, new) = (jobs(1..=10), jobs(3..=20));
+    assert_eq!(
+        lines(diff_snapshots_compact(&old, &new, logs_only())),
+        [
+            (DiffKind::Removed, "INF [app] job 1 done".to_string()),
+            (DiffKind::Removed, "INF [app] job 2 done".to_string()),
+            (
+                DiffKind::Added,
+                "INF ×10 [app] job <num> done (latest: \"job 20 done\")".to_string()
+            ),
+        ]
+    );
+    assert_eq!(lines(diff_snapshots(&old, &new, logs_only())).len(), 12);
+    assert!(diff_snapshots_compact(&new, &new, logs_only()).is_unchanged());
+}
+
+#[test]
+fn render_text_like_matches_collapsed_and_full_saved_text() {
+    let snap = log_snapshot(vec![info("a"), info("a"), info("b")]);
+    for budget_chars in [Some(DEFAULT_BUDGET_CHARS), None] {
+        let saved = render_text(
+            &snap,
+            &RenderOptions {
+                budget_chars,
+                ..RenderOptions::default()
+            },
+        );
+        assert_eq!(render_text_like(&snap, SectionMask::all(), &saved), saved);
+    }
 }

@@ -1,17 +1,17 @@
 //! Structured snapshot diff engine (`unchanged` vs section-grouped `+`/`-`/`~`).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 
-use crate::log_group::{LogGroupKey, format_log_group, format_log_group_diff, group_with_members};
+use crate::log_group::{format_log_group, group_log_entries};
 use crate::model::{
     LogEntry, MAX_VALUE_RENDER_CHARS, MetricsSection, NetRequest, SectionMask, Snapshot,
     SocketEntry, StorageItem, StorageKind, UiNode,
 };
 use crate::render::{
-    format_bytes, format_net_request, format_socket, format_storage_item, format_ui_node,
-    sanitize_inline,
+    format_bytes, format_log_entry, format_net_request, format_socket, format_storage_item,
+    format_ui_node, sanitize_inline,
 };
 
 /// Kind of change represented by a single diff line.
@@ -77,6 +77,26 @@ impl SnapshotDiff {
 /// excluded so two captures of an unchanged application report `unchanged`.
 #[must_use]
 pub fn diff_snapshots(old: &Snapshot, new: &Snapshot, sections: SectionMask) -> SnapshotDiff {
+    diff_with(old, new, sections, false)
+}
+
+/// Like [`diff_snapshots`], with repeated log lines collapsed among the added
+/// and among the removed ones.
+#[must_use]
+pub fn diff_snapshots_compact(
+    old: &Snapshot,
+    new: &Snapshot,
+    sections: SectionMask,
+) -> SnapshotDiff {
+    diff_with(old, new, sections, true)
+}
+
+fn diff_with(
+    old: &Snapshot,
+    new: &Snapshot,
+    sections: SectionMask,
+    collapse_logs: bool,
+) -> SnapshotDiff {
     let mut diff = SnapshotDiff::default();
 
     diff_meta(old, new, &mut diff.meta);
@@ -85,7 +105,12 @@ pub fn diff_snapshots(old: &Snapshot, new: &Snapshot, sections: SectionMask) -> 
         diff_ui(&old.ui.nodes, &new.ui.nodes, &mut diff.ui);
     }
     if sections.logs {
-        diff_logs(&old.logs.entries, &new.logs.entries, &mut diff.logs);
+        diff_logs(
+            &old.logs.entries,
+            &new.logs.entries,
+            collapse_logs,
+            &mut diff.logs,
+        );
     }
     if sections.network {
         diff_requests(
@@ -241,69 +266,79 @@ fn diff_ui(old_nodes: &[UiNode], new_nodes: &[UiNode], out: &mut Vec<DiffLine>) 
     }
 }
 
+type LogFingerprint<'a> = (u8, &'a str, &'a str, Option<&'a str>);
 type RequestFingerprint<'a> = (&'a str, &'a str, Option<u16>, bool, Option<&'a str>);
 
-/// Compares logs by group. A group counts as changed when its entries differ,
-/// not when only their timestamps do.
-fn diff_logs(old_logs: &[LogEntry], new_logs: &[LogEntry], out: &mut Vec<DiffLine>) {
-    let old_groups = group_with_members(old_logs);
-    let new_groups = group_with_members(new_logs);
-    let old_by_key: HashMap<LogGroupKey, usize> = old_groups
-        .iter()
-        .enumerate()
-        .map(|(i, (g, _))| (g.key(), i))
-        .collect();
-    let new_keys: HashSet<LogGroupKey> = new_groups.iter().map(|(g, _)| g.key()).collect();
-
-    for (group, _) in &old_groups {
-        if !new_keys.contains(&group.key()) {
-            out.push(DiffLine {
-                kind: DiffKind::Removed,
-                text: format_log_group(group, MAX_VALUE_RENDER_CHARS),
-            });
-        }
-    }
-
-    for (group, members) in &new_groups {
-        let Some(&old_index) = old_by_key.get(&group.key()) else {
-            out.push(DiffLine {
-                kind: DiffKind::Added,
-                text: format_log_group(group, MAX_VALUE_RENDER_CHARS),
-            });
-            continue;
-        };
-        let (old_group, old_members) = &old_groups[old_index];
-
-        let mut unmatched: HashMap<(&str, Option<&str>), usize> = HashMap::new();
-        for &i in old_members {
-            *unmatched.entry(log_content(&old_logs[i])).or_default() += 1;
-        }
-        let mut first_new = None;
-        for &i in members {
-            match unmatched.get_mut(&log_content(&new_logs[i])) {
-                Some(count) if *count > 0 => *count -= 1,
-                _ => {
-                    first_new.get_or_insert(i);
-                }
-            }
-        }
-        if first_new.is_none() && old_group.count == group.count {
-            continue;
-        }
-        // Show a line that wasn't there before, if there is one.
-        let mut shown = group.clone();
-        if let Some(i) = first_new {
-            shown.example = new_logs[i].clone();
-        }
-        out.push(DiffLine {
-            kind: DiffKind::Changed,
-            text: format_log_group_diff(old_group, &shown, MAX_VALUE_RENDER_CHARS),
-        });
-    }
+fn log_fingerprint(entry: &LogEntry) -> LogFingerprint<'_> {
+    let lvl = match entry.level {
+        crate::model::LogLevel::Error => 0,
+        crate::model::LogLevel::Warn => 1,
+        crate::model::LogLevel::Info => 2,
+        crate::model::LogLevel::Debug => 3,
+    };
+    (
+        lvl,
+        entry.source.as_str(),
+        entry.message.as_str(),
+        entry.location.as_deref(),
+    )
 }
 
-fn log_content(entry: &LogEntry) -> (&str, Option<&str>) {
-    (entry.message.as_str(), entry.location.as_deref())
+fn diff_logs(
+    old_logs: &[LogEntry],
+    new_logs: &[LogEntry],
+    collapse: bool,
+    out: &mut Vec<DiffLine>,
+) {
+    let mut new_counts: HashMap<LogFingerprint<'_>, usize> = HashMap::new();
+    for entry in new_logs {
+        *new_counts.entry(log_fingerprint(entry)).or_default() += 1;
+    }
+
+    let mut old_counts: HashMap<LogFingerprint<'_>, usize> = HashMap::new();
+    for entry in old_logs {
+        *old_counts.entry(log_fingerprint(entry)).or_default() += 1;
+    }
+
+    let mut removed = Vec::new();
+    let mut remaining_new = new_counts;
+    for entry in old_logs {
+        let fp = log_fingerprint(entry);
+        if let Some(count) = remaining_new.get_mut(&fp) {
+            if *count > 0 {
+                *count -= 1;
+                continue;
+            }
+        }
+        removed.push(entry.clone());
+    }
+
+    let mut added = Vec::new();
+    let mut remaining_old = old_counts;
+    for entry in new_logs {
+        let fp = log_fingerprint(entry);
+        if let Some(count) = remaining_old.get_mut(&fp) {
+            if *count > 0 {
+                *count -= 1;
+                continue;
+            }
+        }
+        added.push(entry.clone());
+    }
+
+    for (kind, entries) in [(DiffKind::Removed, removed), (DiffKind::Added, added)] {
+        if collapse {
+            out.extend(group_log_entries(&entries).iter().map(|group| DiffLine {
+                kind,
+                text: format_log_group(group, &entries, MAX_VALUE_RENDER_CHARS),
+            }));
+        } else {
+            out.extend(entries.iter().map(|entry| DiffLine {
+                kind,
+                text: format_log_entry(entry, MAX_VALUE_RENDER_CHARS),
+            }));
+        }
+    }
 }
 
 fn request_fingerprint(req: &NetRequest) -> RequestFingerprint<'_> {

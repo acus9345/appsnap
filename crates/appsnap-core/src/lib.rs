@@ -18,11 +18,11 @@ pub use denylist::{
     check_path, check_process, check_target_descriptor, check_target_meta, filter_targets,
     is_denied_descriptor, is_denied_path, is_denied_process_name, is_denied_text,
 };
-pub use diff::{DiffKind, DiffLine, SnapshotDiff, diff_snapshots, diff_text_lines, render_diff};
-pub use log_group::{
-    LogGroup, LogGroupKey, LogGroupUpdate, LogGrouper, format_log_group, group_log_entries,
-    normalize_log_message,
+pub use diff::{
+    DiffKind, DiffLine, SnapshotDiff, diff_snapshots, diff_snapshots_compact, diff_text_lines,
+    render_diff,
 };
+pub use log_group::{LogGroup, format_log_group, group_log_entries, normalize_log_message};
 pub use logs::{
     AgentCursorFile, CURSOR_SCHEMA_VERSION, DEFAULT_AGENT_ID, FILE_CURSOR_SAMPLE_BYTES,
     FileCursorState, LogBatch, LogCursorStore, StreamCursorState, enforce_logs_cap, fnv1a_64,
@@ -47,7 +47,7 @@ pub use redact::{
 };
 pub use render::{
     RenderOptions, format_bytes, format_log_line, render_json, render_logs_text,
-    render_logs_text_with_warning, render_text, select_budgeted_log_indices,
+    render_logs_text_with_warning, render_text, render_text_like, select_budgeted_log_indices,
 };
 pub use store::{
     Clock, DEFAULT_GC_MAX_AGE_DAYS, DEFAULT_GC_MAX_BYTES, FixedClock, GcPolicy, GcReport,
