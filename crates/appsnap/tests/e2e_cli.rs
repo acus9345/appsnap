@@ -1704,3 +1704,101 @@ fn cli_metrics_snapshot_watch_run_and_adr006_refusal() {
         "expected ADR-006 error, got: {err}"
     );
 }
+
+#[test]
+fn cli_500_line_log_fixture_collapses_in_see_and_diff() {
+    let tmp = TempDir::new().expect("tempdir");
+    let store = tmp.path().join("store");
+
+    // 1. 500-line log fixture renders as a single grouped entry well inside default budget.
+    let fixture_500 = tmp.path().join("loop500.log");
+    let mut content_500 = String::new();
+    for i in 1..=500usize {
+        let mins = 1 + (i / 60);
+        let secs = i % 60;
+        content_500.push_str(&format!(
+            "12:{mins:02}:{secs:02} ERROR Failed to fetch /api/user/{i} key={FAKE_API_KEY}\n"
+        ));
+    }
+    fs::write(&fixture_500, &content_500).expect("write 500-line fixture");
+
+    let see_out = appsnap_cmd(&store)
+        .args(["see", "--log", fixture_500.to_str().unwrap()])
+        .output()
+        .expect("run see on 500-line fixture");
+    assert!(
+        see_out.status.success(),
+        "see 500-line failed: {}",
+        String::from_utf8_lossy(&see_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&see_out.stdout);
+    assert!(
+        stdout.chars().count() < 1_000,
+        "expected well inside default 12000-char budget, got {} chars:\n{stdout}",
+        stdout.chars().count()
+    );
+    assert!(
+        stdout.contains("[logs] (1 shown from 500 lines, 500 errors, 0 warn)"),
+        "unexpected [logs] header:\n{stdout}"
+    );
+    assert!(
+        stdout.contains(
+            "ERR ×500 (12:01:01–12:09:20) [loop500.log] ERROR Failed to fetch /api/user/<id>"
+        ),
+        "missing grouped entry:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("e.g. \"ERROR Failed to fetch /api/user/1 key=<REDACTED:api_key>\""),
+        "missing example line:\n{stdout}"
+    );
+    assert!(!stdout.contains(FAKE_API_KEY), "secret leaked:\n{stdout}");
+    assert!(!stdout.contains("omitted; use --full"));
+
+    // 2. `see --diff` collapses growing repeat counts into one `~` line.
+    let diff_log = tmp.path().join("grow.log");
+    let mut initial = String::new();
+    for i in 1..=200usize {
+        let mins = 1 + (i / 60);
+        let secs = i % 60;
+        initial.push_str(&format!(
+            "12:{mins:02}:{secs:02} ERROR Failed to fetch /api/user/{i}\n"
+        ));
+    }
+    fs::write(&diff_log, &initial).expect("write initial grow.log");
+
+    let baseline = appsnap_cmd(&store)
+        .args(["see", "--log", diff_log.to_str().unwrap(), "--diff"])
+        .output()
+        .expect("run baseline see --diff");
+    assert!(baseline.status.success());
+
+    let mut appended = String::new();
+    for i in 201..=250usize {
+        let mins = 1 + (i / 60);
+        let secs = i % 60;
+        appended.push_str(&format!(
+            "12:{mins:02}:{secs:02} ERROR Failed to fetch /api/user/{i}\n"
+        ));
+    }
+    let mut f = fs::OpenOptions::new()
+        .append(true)
+        .open(&diff_log)
+        .expect("open grow.log");
+    f.write_all(appended.as_bytes()).expect("append grow.log");
+    drop(f);
+
+    let delta = appsnap_cmd(&store)
+        .args(["see", "--log", diff_log.to_str().unwrap(), "--diff"])
+        .output()
+        .expect("run delta see --diff");
+    assert!(delta.status.success());
+    let delta_out = String::from_utf8_lossy(&delta.stdout);
+    assert!(
+        delta_out.contains("~ ERR ×200 -> ×250"),
+        "expected compact count delta:\n{delta_out}"
+    );
+    assert!(
+        delta_out.contains("Failed to fetch /api/user/<id>"),
+        "expected pattern in diff:\n{delta_out}"
+    );
+}

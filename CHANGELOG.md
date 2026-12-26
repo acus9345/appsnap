@@ -6,6 +6,14 @@ and this project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Repeated and near-identical log lines are shown as one line with a count, a time range and an example, in `see`, `capture`, `diff`, `logs` and the MCP tools. Lines with different levels, sources, or status and error codes stay apart. `--full`, `--follow` and `--json` still have every line.
+
+### Changed
+
+- Comparing snapshots reports logs per group: one `~` line with the old and new count instead of a line for each entry.
+
 ## [0.3.0] - 2026-12-25
 
 ### Added

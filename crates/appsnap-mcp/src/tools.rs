@@ -169,7 +169,7 @@ fn logs_tool_schema() -> Value {
             "full": {
                 "type": "boolean",
                 "default": false,
-                "description": "Disable character budget truncation."
+                "description": "Disable character budget truncation, and list repeated log lines one by one."
             },
             "json": {
                 "type": "boolean",
@@ -259,7 +259,7 @@ fn capture_tool_schema(include_diff_and_save: bool) -> Value {
         json!({
             "type": "boolean",
             "default": false,
-            "description": "Disable character budget truncation."
+            "description": "Disable character budget truncation, and list repeated log lines one by one."
         }),
     );
     if include_diff_and_save {

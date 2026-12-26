@@ -5,6 +5,7 @@
 pub mod collector;
 pub mod denylist;
 pub mod diff;
+pub mod log_group;
 pub mod logs;
 pub mod metrics;
 pub mod model;
@@ -18,6 +19,10 @@ pub use denylist::{
     is_denied_descriptor, is_denied_path, is_denied_process_name, is_denied_text,
 };
 pub use diff::{DiffKind, DiffLine, SnapshotDiff, diff_snapshots, diff_text_lines, render_diff};
+pub use log_group::{
+    LogGroup, LogGroupKey, LogGroupUpdate, LogGrouper, format_log_group, group_log_entries,
+    normalize_log_message,
+};
 pub use logs::{
     AgentCursorFile, CURSOR_SCHEMA_VERSION, DEFAULT_AGENT_ID, FILE_CURSOR_SAMPLE_BYTES,
     FileCursorState, LogBatch, LogCursorStore, StreamCursorState, enforce_logs_cap, fnv1a_64,

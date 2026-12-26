@@ -148,6 +148,17 @@ handles=553 (min 553, max 553) threads=15 (min 15, max 15) sockets=2 (min 2, max
 
 輸出超過 `--budget`（預設 `12000` 字元）時，會依比例分配給各已啟用區段，並優先保留警示與聚焦中的 UI 控制項、`ERR`/`WRN` 日誌、失敗的 HTTP 請求、監聽中的 socket，以及儲存區標頭。
 
+### 重複的日誌
+
+`see`、`capture`、`diff` 與 `logs` 會把重複或近乎相同的日誌合併成一行，並附上次數、時間範圍與一個例子：
+
+```text
+[logs] (2 shown from 340 lines, 338 errors, 0 warn)
+ERR ×338 (12:01:01–12:06:40) [console] Failed to fetch /api/user/<id> (e.g. "Failed to fetch /api/user/1")
+```
+
+只有數字、ID、時間戳記、IP 位址或檔案路徑不同的行，會視為近乎相同。等級、來源，以及狀態碼或錯誤碼不同的行（例如 `GET /x 200` 與 `GET /x 500`）不會合併。`--full` 與 `--follow` 會列出每一行，`--json` 也一律包含全部內容。
+
 ## 安全、隱私與預設值
 
 - **機密遮蔽（預設開啟）：** 遮蔽敏感鍵名（`token`、`secret`、`password`、`auth`、`session`、`cookie`、`jwt`、`api_key`、`bearer`、`credential`、`private_key` 等）、HTTP 標頭（`Authorization`、`Cookie`、`Set-Cookie`、`X-Api-Key`）、密碼輸入框，以及 token 值樣式（JWT、`Bearer`/`Basic` 憑證、`sk-`、`ghp_`、`github_pat_`、`AIza`、`AKIA`、`xox*-`）。傳入 `--no-redact` 會停用值的遮蔽，並在快照標頭加上 `[WARNING: redaction disabled]`。

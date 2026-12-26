@@ -116,7 +116,7 @@ pub struct CaptureFlags {
     )]
     pub budget: usize,
 
-    /// Disable character budget truncation.
+    /// Disable character budget truncation, and list repeated log lines one by one.
     #[arg(long = "full")]
     pub full: bool,
 
@@ -289,7 +289,7 @@ pub struct RunArgs {
     )]
     pub budget: usize,
 
-    /// Disable character budget truncation.
+    /// Disable character budget truncation, and list repeated log lines one by one.
     #[arg(long = "full")]
     pub full: bool,
 
@@ -386,7 +386,7 @@ pub struct LogsArgs {
     )]
     pub budget: usize,
 
-    /// Disable character budget truncation.
+    /// Disable character budget truncation, and list repeated log lines one by one.
     #[arg(long = "full")]
     pub full: bool,
 

@@ -148,6 +148,17 @@ handles=553 (min 553, max 553) threads=15 (min 15, max 15) sockets=2 (min 2, max
 
 When rendered output exceeds `--budget` (default `12000` chars), space is allocated proportionally across enabled sections while prioritizing alerts/focused UI controls, `ERR`/`WRN` logs, failed HTTP requests, listening sockets, and storage headers.
 
+### Repeated log lines
+
+`see`, `capture`, `diff` and `logs` show repeated and near-identical log lines as one line with a count, a time range and an example:
+
+```text
+[logs] (2 shown from 340 lines, 338 errors, 0 warn)
+ERR ×338 (12:01:01–12:06:40) [console] Failed to fetch /api/user/<id> (e.g. "Failed to fetch /api/user/1")
+```
+
+Lines count as near-identical when they differ only in numbers, IDs, timestamps, IP addresses or file paths. Different levels, sources, and status or error codes (`GET /x 200` and `GET /x 500`) stay apart. `--full` and `--follow` list every line, and `--json` always has all of them.
+
 ## Safety, Privacy & Defaults
 
 - **Secret redaction (ON by default):** Redacts sensitive key names (`token`, `secret`, `password`, `auth`, `session`, `cookie`, `jwt`, `api_key`, `bearer`, `credential`, `private_key`, etc.), HTTP headers (`Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key`), password UI inputs, and token value patterns (JWTs, `Bearer`/`Basic` credentials, `sk-`, `ghp_`, `github_pat_`, `AIza`, `AKIA`, `xox*-`). Passing `--no-redact` disables value redaction and stamps `[WARNING: redaction disabled]` in the snapshot header.
