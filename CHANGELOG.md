@@ -6,6 +6,10 @@ and this project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- Updated `serde` and `pin-project-lite`: the locked versions had been yanked from crates.io, so `cargo install --locked` printed warnings.
+
 ## [0.3.0] - 2026-12-25
 
 ### Added
